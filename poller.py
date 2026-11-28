@@ -530,6 +530,90 @@ def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
     }
 
 
+@browser(headless=True, block_images=True, create_error_logs=False, output=None)
+def _botasaurus_bms_session(driver: Driver, data):
+    """Fetch all BMS venue URLs and any *16 date tabs in a single shared browser session."""
+    keyword = data["keyword"]
+    format_req = data["format_req"]
+    results = []
+    first = True
+
+    for tgt in data["targets"]:
+        if first:
+            driver.google_get(tgt["url"])
+            first = False
+        else:
+            driver.short_random_sleep()
+            driver.get(tgt["url"])
+
+        html = driver.page_html or ""
+        status = 200 if len(html) > 10000 else 403
+        stats = _extract_bms_show_stats(html, keyword, format_req) if status == 200 else None
+        date_results = []
+
+        if stats:
+            for d in stats["show_dates"]:
+                dc = str(d.get("DateCode", ""))
+                if dc.endswith("16") and not d.get("isDisabled"):
+                    driver.short_random_sleep()
+                    driver.get(f"{tgt['url']}/{dc}")
+                    d_html = driver.page_html or ""
+                    d_status = 200 if len(d_html) > 10000 else 403
+                    d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
+                    date_results.append({
+                        "date_code": dc,
+                        "status": d_status,
+                        "len": len(d_html),
+                        "stats": d_stats,
+                    })
+
+        results.append({
+            "target": tgt,
+            "status": status,
+            "len": len(html),
+            "stats": stats,
+            "date_results": date_results,
+        })
+
+    return results
+
+
+def _process_bms_stats(tgt, status, html_len, stats, keyword, city, discoveries, label=""):
+    log_prefix = "[BookMyShow]"
+    suffix = f" [{label}]" if label else ""
+    if stats:
+        print(
+            f"{log_prefix} {tgt['name']}{suffix} -> HTTP {status} | "
+            f"Events: {stats['total_events']} | "
+            f"Tickets/Shows Available: {stats['available_shows']}/{stats['total_shows']} "
+            f"(Seats: {stats['available_seats']}) | "
+            f"Desired ({keyword}/16th/Elite): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
+        )
+        for match in stats["matched_items"]:
+            eval_res = evaluate_show_eligibility(tgt["cinema"], "16th Show", "Palazzo & Luxe 16th Rows A-G Radar", {
+                "is_rows_a_g_open": True,
+                "rows": "Desired Rows A–G (Elite Tier ₹508.34)"
+            })
+            if eval_res["eligible"]:
+                item = {
+                    "title": match["event"].upper(),
+                    "platform": "BookMyShow",
+                    "url": tgt["url"],
+                    "city": city,
+                    "cinema": tgt["cinema"],
+                    "showDate": f"16th Show ({match['showTime']})",
+                    "rows": eval_res.get("rows"),
+                    "format": "IMAX Laser (1.90:1)",
+                    "status": "DESIRED ROWS A–G TICKETS OPENED!",
+                    "ruleType": eval_res["ruleType"],
+                    "badge": eval_res["badge"]
+                }
+                discoveries.append(item)
+                dispatch_alerts(item)
+    else:
+        print(f"{log_prefix} {tgt['name']}{suffix} -> HTTP {status} ({html_len} bytes)")
+
+
 def poll_bms():
     log_prefix = "[BookMyShow]"
     city = CONFIG["CITY"]
@@ -545,62 +629,47 @@ def poll_bms():
     ]
 
     discoveries = []
-    for tgt in targets:
-        status, html = fetch_url(tgt["url"], headers=headers)
+    # Probe first target with fast @request; if blocked (403), run all targets in one shared @browser session
+    probe_status, probe_html = _botasaurus_get({
+        "url": targets[0]["url"],
+        "headers": {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            **headers,
+        },
+        "timeout": CONFIG["TIMEOUT"],
+        "proxy": CONFIG.get("PROXY_URL") or None,
+    })
+
+    if probe_status == 403:
+        print(f"{log_prefix} HTTP 403 on @request, switching to single shared @browser session for all venues...")
+        session_results = _botasaurus_bms_session({
+            "targets": targets,
+            "keyword": keyword,
+            "format_req": format_req,
+        })
+        for res in session_results:
+            _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
+            for dr in res["date_results"]:
+                _process_bms_stats(res["target"], dr["status"], dr["len"], dr["stats"], keyword, city, discoveries, label=dr["date_code"])
+        return discoveries
+
+    # Fast @request path (when not blocked)
+    for idx, tgt in enumerate(targets):
+        status, html = (probe_status, probe_html) if idx == 0 else fetch_url(tgt["url"], headers=headers)
         if status != 200:
             print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes)")
             continue
-
         stats = _extract_bms_show_stats(html, keyword, format_req)
+        _process_bms_stats(tgt, status, len(html), stats, keyword, city, discoveries)
         if stats:
-            print(
-                f"{log_prefix} {tgt['name']} -> HTTP {status} | "
-                f"Events: {stats['total_events']} | "
-                f"Tickets/Shows Available: {stats['available_shows']}/{stats['total_shows']} "
-                f"(Seats: {stats['available_seats']}) | "
-                f"Desired ({keyword}/16th/Elite): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
-            )
-            # Also check 16th date tab if listed in ShowDatesArray
             for d in stats["show_dates"]:
                 dc = str(d.get("DateCode", ""))
                 if dc.endswith("16") and not d.get("isDisabled"):
-                    d_url = f"{tgt['url']}/{dc}"
-                    d_status, d_html = fetch_url(d_url, headers=headers)
-                    if d_status == 200:
-                        d_stats = _extract_bms_show_stats(d_html, keyword, format_req)
-                        if d_stats:
-                            print(
-                                f"{log_prefix} {tgt['name']} [{dc}] -> HTTP {d_status} | "
-                                f"Tickets/Shows Available: {d_stats['available_shows']}/{d_stats['total_shows']} "
-                                f"(Seats: {d_stats['available_seats']}) | "
-                                f"Desired ({keyword}/16th/Elite): {d_stats['desired_shows']} shows ({d_stats['desired_seats']} seats)"
-                            )
-                            stats["matched_items"].extend(d_stats["matched_items"])
-        else:
-            print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes, no showtime state)")
-
-        if stats and stats["matched_items"]:
-            for match in stats["matched_items"]:
-                eval_res = evaluate_show_eligibility(tgt["cinema"], "16th Show", "Palazzo & Luxe 16th Rows A-G Radar", {
-                    "is_rows_a_g_open": True,
-                    "rows": "Desired Rows A–G (Elite Tier ₹508.34)"
-                })
-                if eval_res["eligible"]:
-                    item = {
-                        "title": match["event"].upper(),
-                        "platform": "BookMyShow",
-                        "url": tgt["url"],
-                        "city": city,
-                        "cinema": tgt["cinema"],
-                        "showDate": f"16th Show ({match['showTime']})",
-                        "rows": eval_res.get("rows"),
-                        "format": "IMAX Laser (1.90:1)",
-                        "status": "DESIRED ROWS A–G TICKETS OPENED!",
-                        "ruleType": eval_res["ruleType"],
-                        "badge": eval_res["badge"]
-                    }
-                    discoveries.append(item)
-                    dispatch_alerts(item)
+                    d_status, d_html = fetch_url(f"{tgt['url']}/{dc}", headers=headers)
+                    d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
+                    _process_bms_stats(tgt, d_status, len(d_html), d_stats, keyword, city, discoveries, label=dc)
 
     return discoveries
 
