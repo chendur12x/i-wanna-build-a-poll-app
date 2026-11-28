@@ -53,6 +53,7 @@ jobs:
 
       - name: Execute Guaranteed 5-Min Rows A-G Radar Loop
         env:
+          PYTHONUNBUFFERED: '1'
           MOVIE_KEYWORD: ${{ inputs.movie_keyword || secrets.MOVIE_KEYWORD || 'dune' }}
           CITY: ${{ secrets.CITY || 'chennai' }}
           FORMAT_REQUIRED: ${{ secrets.FORMAT_REQUIRED || 'IMAX' }}
@@ -71,10 +72,10 @@ jobs:
           mkdir -p .cache
           if [ "${{ inputs.test_alert }}" = "true" ]; then
             echo "[Workflow] Running simulated Rows A-G test alert..."
-            python poller.py --test-alert
+            python -u poller.py --test-alert
           fi
           echo "[Workflow] Starting guaranteed 5-minute polling loop (300 minutes / 60 sweeps)..."
-          python poller.py --loop-minutes=300
+          python -u poller.py --loop-minutes=300
 
       - name: Chain Next 5-Hour Polling Cycle (Zero-Gap Continuity)
         if: always()
