@@ -139,7 +139,7 @@ def _botasaurus_get(req: Request, data):
 
 @browser(headless=True, block_images=True, create_error_logs=False, output=None)
 def _botasaurus_browser_get(driver: Driver, data):
-    driver.get(data["url"])
+    driver.google_get(data["url"])
     html = driver.page_html or ""
     status = 200 if len(html) > 10000 else 403
     return status, html
