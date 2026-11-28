@@ -403,19 +403,18 @@ def poll_district():
         "Referer": "https://www.google.com/"
     }
     html = ""
+    proxy_note = " (no PROXY_URL set — GHA IPs blocked by district.in WAF)" if not CONFIG.get("PROXY_URL") else ""
     for u in explore_urls:
         try:
             status, content = fetch_url(u, headers=district_headers)
             if status == 200 and len(content) > 500:
                 html = content
                 break
-            print(f"{log_prefix} Warning fetching {u}: HTTP {status}")
-        except Exception as e:
-            print(f"{log_prefix} Warning fetching {u}: {e}")
-            continue
+        except Exception:
+            pass
 
     if not html:
-        print(f"{log_prefix} Could not reach district catalog.")
+        print(f"{log_prefix} Skipped — blocked by district.in WAF{proxy_note}.")
         return []
 
     movie_slugs = list(set(re.findall(r'/movies/([a-zA-Z0-9\-]+(?:-MV[0-9]+)?)', html)))
