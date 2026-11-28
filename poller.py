@@ -541,25 +541,96 @@ def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
 
 @browser(
     enable_xvfb_virtual_display=_IS_LINUX,
-    block_images=True,
+    block_images=False,
     tiny_profile=True,
-    profile="arrakis_radar",
+    profile="arrakis_district",
     create_error_logs=False,
     output=None,
 )
 def _botasaurus_district_session(driver: Driver, data):
-    """Fetch District movie page & seat maps using headful Chrome + google_get + in-browser fetch."""
+    """Try multiple Botasaurus browser methods for District and log what works."""
     movie_url = data["movie_url"]
     device_id = data["device_id"]
 
-    driver.google_get(movie_url, bypass_cloudflare=True)
-    html = driver.page_html or ""
-    status = 200 if ("__NEXT_DATA__" in html and len(html) > 10000) else 403
-    if status == 403:
-        driver.short_random_sleep()
-        resp = driver.requests.get(movie_url)
-        status = resp.status_code
-        html = resp.text or ""
+    def _has_data(h):
+        return bool(h and "__NEXT_DATA__" in h and len(h) > 10000)
+
+    def _diag(label, h, code=None):
+        t_m = re.search(r'<title[^>]*>(.*?)</title>', h or "", re.S | re.I)
+        title = re.sub(r'\s+', ' ', t_m.group(1)).strip()[:60] if t_m else "none"
+        print(f"[District/Botasaurus] {label} -> status={code} len={len(h or '')} title='{title}'")
+
+    html = ""
+    status = 403
+
+    # Method 1: google_get with bypass_cloudflare=True
+    try:
+        driver.google_get(movie_url, bypass_cloudflare=True)
+        driver.sleep(2)
+        h1 = driver.page_html or ""
+        _diag("M1 google_get", h1, 200 if _has_data(h1) else 403)
+        if _has_data(h1):
+            html, status = h1, 200
+    except Exception as e:
+        print(f"[District/Botasaurus] M1 error: {e}")
+
+    # Method 2: driver.requests.get inside solved browser session
+    if status != 200:
+        try:
+            driver.short_random_sleep()
+            r2 = driver.requests.get(movie_url)
+            h2 = r2.text or ""
+            _diag("M2 requests.get", h2, r2.status_code)
+            if r2.status_code == 200 and _has_data(h2):
+                html, status = h2, 200
+        except Exception as e:
+            print(f"[District/Botasaurus] M2 error: {e}")
+
+    # Method 3: direct driver.get + detect_and_bypass_cloudflare
+    if status != 200:
+        try:
+            driver.get(movie_url, bypass_cloudflare=True)
+            driver.sleep(2)
+            try:
+                driver.detect_and_bypass_cloudflare()
+            except Exception:
+                pass
+            h3 = driver.page_html or ""
+            _diag("M3 direct get+bypass", h3, 200 if _has_data(h3) else 403)
+            if _has_data(h3):
+                html, status = h3, 200
+        except Exception as e:
+            print(f"[District/Botasaurus] M3 error: {e}")
+
+    # Method 4: human_mode + homepage first -> get_via_this_page / in-page fetch
+    if status != 200:
+        try:
+            driver.enable_human_mode()
+            driver.get("https://www.district.in/movies/chennai", bypass_cloudflare=True)
+            driver.sleep(2)
+            h_home = driver.page_html or ""
+            _diag("M4a home", h_home, 200 if len(h_home) > 10000 else 403)
+            driver.get_via_this_page(movie_url)
+            driver.sleep(2)
+            h4 = driver.page_html or ""
+            _diag("M4b get_via_this_page", h4, 200 if _has_data(h4) else 403)
+            if _has_data(h4):
+                html, status = h4, 200
+            else:
+                h5 = driver.run_js(f"""
+                    return (async () => {{
+                        try {{
+                            const r = await fetch({json.dumps(movie_url)});
+                            return r.status + ':::' + await r.text();
+                        }} catch (e) {{ return '0:::'; }}
+                    }})();
+                """) or "0:::"
+                f_code, f_body = h5.split(":::", 1) if ":::" in h5 else ("0", "")
+                _diag("M5 in-page fetch", f_body, f_code)
+                if f_code == "200" and _has_data(f_body):
+                    html, status = f_body, 200
+        except Exception as e:
+            print(f"[District/Botasaurus] M4/M5 error: {e}")
 
     if status != 200 or "__NEXT_DATA__" not in html:
         return {"status": status, "html": "", "seat_maps": {}}
