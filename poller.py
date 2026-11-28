@@ -359,6 +359,9 @@ def send_voice_call(ticket):
         try:
             with urllib.request.urlopen(req, timeout=12) as resp:
                 print(f"[Call/Twilio] Phone call placed! Status: {resp.status}")
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            print(f"[Call/Twilio] Phone call failed: HTTP {e.code} {e.reason} - {err_body}")
         except Exception as e:
             print(f"[Call/Twilio] Phone call failed: {e}")
     else:
@@ -560,6 +563,11 @@ def _botasaurus_bms_session(driver: Driver, data):
             driver.google_get(tgt["url"], bypass_cloudflare=True)
             html = driver.page_html or ""
             status = 200 if len(html) > 10000 else 403
+            if status == 403:
+                driver.short_random_sleep()
+                resp = driver.requests.get(tgt["url"])
+                status = resp.status_code
+                html = resp.text or ""
             first = False
         else:
             driver.short_random_sleep()
