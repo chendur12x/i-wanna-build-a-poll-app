@@ -22,6 +22,7 @@ import urllib.request
 import urllib.error
 from datetime import datetime
 from botasaurus.request import request, Request
+from botasaurus.browser import browser, Driver
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 STATE_FILE = os.path.join(CACHE_DIR, "seen_shows.json")
@@ -43,6 +44,7 @@ CONFIG = {
     "NTFY_TOPIC": os.getenv("NTFY_TOPIC", "chendur12-dune-radar").strip(),
     "SEND_HEARTBEAT": os.getenv("SEND_HEARTBEAT", "true").lower() != "false",
     "BMS_COOKIE": os.getenv("BMS_COOKIE", "").strip(),
+    "PROXY_URL": os.getenv("PROXY_URL", "").strip(),
     
     # Phone Call: Twilio Voice Call
     "TWILIO_ACCOUNT_SID": os.getenv("TWILIO_ACCOUNT_SID", "").strip(),
@@ -125,12 +127,22 @@ def evaluate_show_eligibility(cinema_name, show_date, venue_details="", extra_co
 
 @request(output=None, create_error_logs=False)
 def _botasaurus_get(req: Request, data):
-    resp = req.get(
-        data["url"],
-        headers=data.get("headers") or {},
-        timeout=data.get("timeout", CONFIG["TIMEOUT"]),
-    )
+    kwargs = {
+        "headers": data.get("headers") or {},
+        "timeout": data.get("timeout", CONFIG["TIMEOUT"]),
+    }
+    if data.get("proxy"):
+        kwargs["proxies"] = {"http": data["proxy"], "https": data["proxy"]}
+    resp = req.get(data["url"], **kwargs)
     return resp.status_code, resp.text
+
+
+@browser(headless=True, block_images=True, create_error_logs=False, output=None)
+def _botasaurus_browser_get(driver: Driver, data):
+    driver.get(data["url"])
+    html = driver.page_html or ""
+    status = 200 if len(html) > 10000 else 403
+    return status, html
 
 
 def fetch_url(url, headers=None, retries=0):
@@ -146,7 +158,11 @@ def fetch_url(url, headers=None, retries=0):
             "url": url,
             "headers": default_headers,
             "timeout": CONFIG["TIMEOUT"],
+            "proxy": CONFIG.get("PROXY_URL") or None,
         })
+        if status == 403:
+            print(f"[Botasaurus] HTTP 403 on @request for {url}, falling back to headless @browser...")
+            status, text = _botasaurus_browser_get({"url": url})
         return status, text or ""
     except Exception as e:
         if retries < CONFIG["MAX_RETRIES"]:
