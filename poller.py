@@ -348,11 +348,12 @@ def send_voice_call(ticket):
             "Authorization": f"Basic {auth_str}",
             "Content-Type": "application/x-www-form-urlencoded"
         }
+        import html as html_lib
+        safe_msg = html_lib.escape(msg)
         data = urllib.parse.urlencode({
             "To": to_num,
             "From": from_num,
-            "Url": "https://chendur12x.github.io/i-wanna-build-a-poll-app/twiml.xml",
-            "Method": "GET"
+            "Twiml": f'<Response><Pause length="1"/><Say voice="alice" language="en-IN">{safe_msg}</Say></Response>'
         }).encode("utf-8")
         url = f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Calls.json"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
@@ -526,6 +527,8 @@ def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
                     desired_seats += show_seats
                     matched_items.append({
                         "event": ce_name,
+                        "eventCode": ce.get("EventCode", ""),
+                        "sessionId": str(st.get("SessionId", "")),
                         "showTime": st.get("ShowTime", ""),
                         "dateCode": date_code,
                         "seats": show_seats,
@@ -541,6 +544,73 @@ def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
         "desired_seats": desired_seats,
         "matched_items": matched_items,
     }
+
+
+def _check_rows_ag_on_seatmap(driver: Driver, event_code, venue_code, session_id, date_code):
+    """Open BMS seat-layout page and count available seats in Rows A-G from canvas draw calls."""
+    if not (event_code and venue_code and session_id and date_code):
+        return None
+    seat_url = f"https://in.bookmyshow.com/movies/chen/seat-layout/{event_code}/{venue_code}/{session_id}/{date_code}"
+    driver.get(seat_url)
+    time.sleep(2)
+    driver.run_js("""
+        window.__bmsItems = [];
+        if (!CanvasRenderingContext2D.prototype.__bmsHooked) {
+            CanvasRenderingContext2D.prototype.__bmsHooked = true;
+            const origFillText = CanvasRenderingContext2D.prototype.fillText;
+            CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                const tr = this.getTransform();
+                window.__bmsItems.push({
+                    t: String(text).trim(),
+                    x: Math.round(tr.e + x),
+                    y: Math.round(tr.f + y),
+                    fs: this.fillStyle
+                });
+                return origFillText.apply(this, arguments);
+            };
+        }
+        const els = Array.from(document.querySelectorAll('button, div, span, a'));
+        const btn = els.find(el => el.textContent && el.textContent.trim() === 'Select Seats' && el.children.length === 0);
+        if (btn) btn.click();
+    """)
+    time.sleep(3)
+    res = driver.run_js("""
+        const items = window.__bmsItems || [];
+        const rowLabels = [];
+        for (const i of items) {
+            if (i.fs === '#000000' && i.x < 40 && /^[A-Z]$/.test(i.t)) {
+                if (!rowLabels.find(r => r.t === i.t && Math.abs(r.y - i.y) < 5)) {
+                    rowLabels.push(i);
+                }
+            }
+        }
+        const availDigits = items.filter(i => i.fs === '#666666' && /^\\d+$/.test(i.t));
+        const rowsAG = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+        const agSeats = new Set();
+        const allSeats = new Set();
+        const agRowsFound = new Set();
+
+        for (const s of availDigits) {
+            let bestRow = null, bestDist = 9999;
+            for (const r of rowLabels) {
+                const d = Math.abs(s.y - r.y);
+                if (d < bestDist) { bestDist = d; bestRow = r.t; }
+            }
+            const seatBucket = `${bestRow || 'OTHER'}_${Math.round(s.y / 15)}_${Math.round(s.x / 20)}`;
+            allSeats.add(seatBucket);
+            if (bestRow && bestDist < 15 && rowsAG.has(bestRow)) {
+                agSeats.add(seatBucket);
+                agRowsFound.add(bestRow);
+            }
+        }
+        return {
+            agCount: agSeats.size,
+            totalAvailCount: allSeats.size,
+            agRows: Array.from(agRowsFound).sort(),
+            rowsDetected: rowLabels.length
+        };
+    """)
+    return res
 
 
 @browser(
@@ -587,6 +657,30 @@ def _botasaurus_bms_session(driver: Driver, data):
                     d_status = d_resp.status_code
                     d_html = d_resp.text or ""
                     d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
+                    if d_stats and d_stats["matched_items"]:
+                        venue_code = tgt["url"].rstrip("/").split("/")[-1]
+                        verified_items = []
+                        for item in d_stats["matched_items"]:
+                            sm = _check_rows_ag_on_seatmap(
+                                driver,
+                                item.get("eventCode"),
+                                venue_code,
+                                item.get("sessionId"),
+                                item.get("dateCode"),
+                            )
+                            if sm:
+                                print(
+                                    f"[BookMyShow/SeatMap] {venue_code} {item['showTime']} -> "
+                                    f"Rows A-G available: {sm['agCount']} {sm['agRows']} | "
+                                    f"Total available on map: {sm['totalAvailCount']}"
+                                )
+                                if sm["agCount"] > 0:
+                                    item["seats"] = sm["agCount"]
+                                    item["agRows"] = sm["agRows"]
+                                    verified_items.append(item)
+                        d_stats["matched_items"] = verified_items
+                        d_stats["desired_shows"] = len(verified_items)
+                        d_stats["desired_seats"] = sum(i["seats"] for i in verified_items)
                     date_results.append({
                         "date_code": dc,
                         "status": d_status,
