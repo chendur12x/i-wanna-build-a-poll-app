@@ -421,50 +421,166 @@ def poll_district():
 
     return discoveries
 
+def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
+    """Parse window.__INITIAL_STATE__ from BookMyShow venue page and return show/ticket counts."""
+    m = re.search(r'window\.__INITIAL_STATE__\s*=\s*(\{.*?\});?\s*</script>', html, re.S)
+    if not m:
+        return None
+    try:
+        state = json.loads(m.group(1))
+    except Exception:
+        return None
+
+    queries = state.get("venueShowtimesFunctionalApi", {}).get("queries", {})
+    show_dates = []
+    events = []
+    for qk, qv in queries.items():
+        if "getShowtimesByVenue" in qk:
+            data = qv.get("data") or {}
+            show_dates = data.get("ShowDatesArray") or []
+            sdt = data.get("showDetailsTransformed") or {}
+            events = sdt.get("Event") or []
+            break
+
+    total_shows = 0
+    available_shows = 0
+    available_seats = 0
+    desired_shows = 0
+    desired_seats = 0
+    matched_items = []
+
+    for ev in events:
+        ev_title = ev.get("EventTitle", "")
+        for ce in ev.get("ChildEvents") or []:
+            ce_name = ce.get("EventName", "") or ev_title
+            ev_dim = ce.get("EventDimension", "")
+            full_name = f"{ev_title} {ce_name} {ev_dim}"
+            is_movie_match = keyword in full_name.lower()
+            is_format_match = not format_req or format_req.lower() in full_name.lower()
+
+            for st in ce.get("ShowTimes") or []:
+                total_shows += 1
+                st_avail = str(st.get("AvailStatus", "0"))
+                cats = st.get("Categories") or []
+                show_has_avail = st_avail in ("1", "2") or any(str(c.get("AvailStatus", "0")) in ("1", "2") for c in cats)
+
+                if show_has_avail:
+                    available_shows += 1
+
+                show_seats = 0
+                has_elite_avail = False
+                for c in cats:
+                    c_avail = str(c.get("AvailStatus", "0"))
+                    try:
+                        c_seats = int(c.get("BestAvailableSeats") or 0)
+                    except (TypeError, ValueError):
+                        c_seats = 0
+                    if c_avail in ("1", "2"):
+                        show_seats += c_seats
+                        desc = f"{c.get('PriceDesc', '')} {c.get('CurPrice', '')}".lower()
+                        if "elite" in desc or "508.34" in desc:
+                            has_elite_avail = True
+
+                available_seats += show_seats
+
+                date_code = str(st.get("ShowDateCode", ""))
+                is_16th = date_code.endswith("16")
+                attrs = str(st.get("Attributes", ""))
+                is_desired_format = is_format_match or (format_req.lower() in attrs.lower())
+
+                if is_movie_match and is_desired_format and is_16th and show_has_avail and has_elite_avail:
+                    desired_shows += 1
+                    desired_seats += show_seats
+                    matched_items.append({
+                        "event": ce_name,
+                        "showTime": st.get("ShowTime", ""),
+                        "dateCode": date_code,
+                        "seats": show_seats,
+                    })
+
+    return {
+        "show_dates": show_dates,
+        "total_events": len(events),
+        "total_shows": total_shows,
+        "available_shows": available_shows,
+        "available_seats": available_seats,
+        "desired_shows": desired_shows,
+        "desired_seats": desired_seats,
+        "matched_items": matched_items,
+    }
+
+
 def poll_bms():
     log_prefix = "[BookMyShow]"
     city = CONFIG["CITY"]
     keyword = CONFIG["MOVIE_KEYWORD"]
+    format_req = CONFIG["FORMAT_REQUIRED"]
     headers = {"Referer": "https://in.bookmyshow.com/", "x-bms-app": "web"}
     if CONFIG["BMS_COOKIE"]:
         headers["Cookie"] = CONFIG["BMS_COOKIE"]
 
     targets = [
-        {"name": "PVR INOX Palazzo IMAX (16th Watcher)", "url": "https://in.bookmyshow.com/cinemas/che/pvr-palazzo-the-nexus-vijaya-mall-vadapalani-chennai/buytickets/PALZ/", "cinema": "PVR INOX Palazzo IMAX (Nexus Vijaya)"},
-        {"name": "PVR INOX Luxe IMAX (16th Watcher)", "url": "https://in.bookmyshow.com/cinemas/che/pvr-inox-luxe-phoenix-marketcity-velachery-chennai/buytickets/INLU/", "cinema": "PVR INOX Luxe IMAX (Phoenix Marketcity)"}
+        {"name": "PVR INOX Palazzo IMAX (PVPZ)", "url": "https://in.bookmyshow.com/cinemas/chen/pvr-palazzo-the-nexus-vijaya-mall/buytickets/PVPZ", "cinema": "PVR INOX Palazzo IMAX (Nexus Vijaya)"},
+        {"name": "INOX LUXE Phoenix Market City (INPR)", "url": "https://in.bookmyshow.com/cinemas/chen/inox-luxe-phoenix-market-city-velachery/buytickets/INPR", "cinema": "PVR INOX Luxe IMAX (Phoenix Marketcity)"}
     ]
 
     discoveries = []
     for tgt in targets:
         status, html = fetch_url(tgt["url"], headers=headers)
-        print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes)")
         if status != 200:
+            print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes)")
             continue
-        has_movie = keyword in html.lower()
-        has_16th = bool(re.search(r'(?:16th|-16\b|16-|\b16\b)', html, re.I))
 
-        if has_movie and has_16th:
-            has_rows_ag = bool(re.search(r'(?:rows?[-_\s]*[a-g]\b|elite|₹?508(?:\.34)?)', html, re.I))
-            eval_res = evaluate_show_eligibility(tgt["cinema"], "16th Show", "Palazzo & Luxe 16th Rows A-G Radar", {
-                "is_rows_a_g_open": has_rows_ag,
-                "rows": "Desired Rows A–G (Elite Tier ₹508.34)"
-            })
-            if eval_res["eligible"]:
-                item = {
-                    "title": keyword.upper(),
-                    "platform": "BookMyShow",
-                    "url": tgt["url"],
-                    "city": city,
-                    "cinema": tgt["cinema"],
-                    "showDate": "16th Show",
-                    "rows": eval_res.get("rows"),
-                    "format": "IMAX Laser (1.90:1)",
-                    "status": "DESIRED ROWS A–G TICKETS OPENED!",
-                    "ruleType": eval_res["ruleType"],
-                    "badge": eval_res["badge"]
-                }
-                discoveries.append(item)
-                dispatch_alerts(item)
+        stats = _extract_bms_show_stats(html, keyword, format_req)
+        if stats:
+            print(
+                f"{log_prefix} {tgt['name']} -> HTTP {status} | "
+                f"Events: {stats['total_events']} | "
+                f"Tickets/Shows Available: {stats['available_shows']}/{stats['total_shows']} "
+                f"(Seats: {stats['available_seats']}) | "
+                f"Desired ({keyword}/16th/Elite): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
+            )
+            # Also check 16th date tab if listed in ShowDatesArray
+            for d in stats["show_dates"]:
+                dc = str(d.get("DateCode", ""))
+                if dc.endswith("16") and not d.get("isDisabled"):
+                    d_url = f"{tgt['url']}/{dc}"
+                    d_status, d_html = fetch_url(d_url, headers=headers)
+                    if d_status == 200:
+                        d_stats = _extract_bms_show_stats(d_html, keyword, format_req)
+                        if d_stats:
+                            print(
+                                f"{log_prefix} {tgt['name']} [{dc}] -> HTTP {d_status} | "
+                                f"Tickets/Shows Available: {d_stats['available_shows']}/{d_stats['total_shows']} "
+                                f"(Seats: {d_stats['available_seats']}) | "
+                                f"Desired ({keyword}/16th/Elite): {d_stats['desired_shows']} shows ({d_stats['desired_seats']} seats)"
+                            )
+                            stats["matched_items"].extend(d_stats["matched_items"])
+        else:
+            print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes, no showtime state)")
+
+        if stats and stats["matched_items"]:
+            for match in stats["matched_items"]:
+                eval_res = evaluate_show_eligibility(tgt["cinema"], "16th Show", "Palazzo & Luxe 16th Rows A-G Radar", {
+                    "is_rows_a_g_open": True,
+                    "rows": "Desired Rows A–G (Elite Tier ₹508.34)"
+                })
+                if eval_res["eligible"]:
+                    item = {
+                        "title": match["event"].upper(),
+                        "platform": "BookMyShow",
+                        "url": tgt["url"],
+                        "city": city,
+                        "cinema": tgt["cinema"],
+                        "showDate": f"16th Show ({match['showTime']})",
+                        "rows": eval_res.get("rows"),
+                        "format": "IMAX Laser (1.90:1)",
+                        "status": "DESIRED ROWS A–G TICKETS OPENED!",
+                        "ruleType": eval_res["ruleType"],
+                        "badge": eval_res["badge"]
+                    }
+                    discoveries.append(item)
+                    dispatch_alerts(item)
 
     return discoveries
 
