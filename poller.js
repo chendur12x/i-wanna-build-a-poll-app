@@ -46,10 +46,7 @@ let config = {
   TWILIO_ACCOUNT_SID: (process.env.TWILIO_ACCOUNT_SID || '').trim(),
   TWILIO_AUTH_TOKEN: (process.env.TWILIO_AUTH_TOKEN || '').trim(),
   TWILIO_FROM_NUMBER: (process.env.TWILIO_FROM_NUMBER || '').trim(),
-  TO_PHONE_NUMBER: (process.env.TO_PHONE_NUMBER || '').trim(),
-
-  // Phone Call Alerts: CallMeBot Telegram Voice Call (100% Free automated voice call)
-  CALLMEBOT_TELEGRAM_USER: (process.env.CALLMEBOT_TELEGRAM_USER || 'chendur12').trim()
+  TO_PHONE_NUMBER: (process.env.TO_PHONE_NUMBER || '').trim()
 };
 
 // Merge config.json if present locally
@@ -496,57 +493,38 @@ function postForm(targetUrl, formBody, customHeaders = {}) {
 }
 
 /**
- * Dispatch Automated Voice Call Alert (Twilio Cellular Call & CallMeBot Telegram Call)
+ * Dispatch Automated Voice Call Alert via Twilio Cellular Call
  */
 async function sendVoiceCallAlert(ticketInfo) {
-  const isRowsAG = ticketInfo.ruleType === 'ROWS_A_TO_G_RELEASE' || ticketInfo.ruleType === 'LAST_5_ROWS_LATE_RELEASE';
-  const isBasera = ticketInfo.ruleType === 'BASERA_MALL_EXCLUSIVE';
+  const spokenMessage = `Urgent seat alert! Desired rows A to G tickets have just opened up at ${ticketInfo.cinema || 'Palazzo or Luxe IMAX'} for the 16th show! Open your app and book your seats immediately!`;
+  const safeSpoken = spokenMessage.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-  let spokenMessage = '';
-  if (isRowsAG) {
-    spokenMessage = `Urgent seat alert! Desired rows A to G tickets have just opened up at ${ticketInfo.cinema} for the 16th show! Open your app and book your seats immediately!`;
-  } else if (isBasera) {
-    spokenMessage = `Urgent ticket alert! Dune 3 tickets are now live at Basera Mall Chennai. Check your notifications and book tickets immediately!`;
-  } else {
-    spokenMessage = `Urgent ticket alert! A new 16th show has just been added at ${ticketInfo.cinema || 'Chennai multiplex'}. Check your notifications to book now!`;
+  if (!config.TWILIO_ACCOUNT_SID || !config.TWILIO_AUTH_TOKEN || !config.TWILIO_FROM_NUMBER || !config.TO_PHONE_NUMBER) {
+    console.log('[Call/Twilio] Skipping voice call (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER, or TO_PHONE_NUMBER not configured).');
+    return;
   }
 
-  // 1. Twilio Cellular Voice Call
-  if (config.TWILIO_ACCOUNT_SID && config.TWILIO_AUTH_TOKEN && config.TWILIO_FROM_NUMBER && config.TO_PHONE_NUMBER) {
-    console.log(`[Call/Twilio] 📞 Dialing phone call to ${config.TO_PHONE_NUMBER}...`);
-    try {
-      const twiml = `<Response><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${spokenMessage}</Say><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${spokenMessage}</Say></Response>`;
-      const authHeader = 'Basic ' + Buffer.from(`${config.TWILIO_ACCOUNT_SID}:${config.TWILIO_AUTH_TOKEN}`).toString('base64');
-      const params = new URLSearchParams({
-        To: config.TO_PHONE_NUMBER,
-        From: config.TWILIO_FROM_NUMBER,
-        Twiml: twiml
-      });
+  console.log(`[Call/Twilio] 📞 Dialing cellular phone call to ${config.TO_PHONE_NUMBER}...`);
+  try {
+    const twiml = `<Response><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${safeSpoken}</Say><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${safeSpoken}</Say></Response>`;
+    const authHeader = 'Basic ' + Buffer.from(`${config.TWILIO_ACCOUNT_SID}:${config.TWILIO_AUTH_TOKEN}`).toString('base64');
+    const params = new URLSearchParams({
+      To: config.TO_PHONE_NUMBER,
+      From: config.TWILIO_FROM_NUMBER,
+      Twiml: twiml
+    });
 
-      const url = `https://api.twilio.com/2010-04-01/Accounts/${config.TWILIO_ACCOUNT_SID}/Calls.json`;
-      const res = await postForm(url, params.toString(), {
-        'Authorization': authHeader
-      });
+    const url = `https://api.twilio.com/2010-04-01/Accounts/${config.TWILIO_ACCOUNT_SID}/Calls.json`;
+    const res = await postForm(url, params.toString(), {
+      'Authorization': authHeader
+    });
+    if (res.status >= 200 && res.status < 300) {
       console.log(`[Call/Twilio] Phone call initiated successfully! HTTP ${res.status}`);
-    } catch (err) {
-      console.error(`[Call/Twilio] Failed to initiate voice call: ${err.message}`);
+    } else {
+      console.error(`[Call/Twilio] Twilio API returned HTTP ${res.status}: ${res.data}`);
     }
-  }
-
-  // 2. CallMeBot Telegram Automated Voice Call (Free)
-  if (config.CALLMEBOT_TELEGRAM_USER) {
-    const rawUser = config.CALLMEBOT_TELEGRAM_USER.replace(/^@/, '').trim();
-    console.log(`[Call/CallMeBot] 📞 Triggering Telegram voice call to @${rawUser}...`);
-    try {
-      const shortMsg = isRowsAG
-        ? `Urgent! Desired rows A to G tickets just opened at Palazzo or Luxe IMAX for 16th show! Book now!`
-        : (isBasera ? `Urgent! Dune 3 tickets are now live at Basera Mall Chennai. Book immediately!` : `Urgent! New 16th show added at Chennai multiplex. Book now!`);
-      const callUrl = `https://api.callmebot.com/start.php?user=@${rawUser}&text=${encodeURIComponent(shortMsg)}&lang=en-US-Standard-B`;
-      const res = await fetchUrl(callUrl);
-      console.log(`[Call/CallMeBot] Telegram voice call triggered! HTTP ${res.status}`);
-    } catch (err) {
-      console.error(`[Call/CallMeBot] Voice call error: ${err.message}`);
-    }
+  } catch (err) {
+    console.error(`[Call/Twilio] Failed to initiate voice call: ${err.message}`);
   }
 }
 

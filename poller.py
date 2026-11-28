@@ -319,15 +319,8 @@ def send_voice_call(ticket):
                 print(f"[Call/Twilio] Phone call placed! Status: {resp.status}")
         except Exception as e:
             print(f"[Call/Twilio] Phone call failed: {e}")
-
-    # 2. CallMeBot Free Telegram Voice Call
-    tg_user = CONFIG["CALLMEBOT_TELEGRAM_USER"].replace("@", "").strip()
-    if tg_user:
-        print(f"[Call/CallMeBot] 📞 Triggering Telegram voice call to @{tg_user}...")
-        import urllib.parse
-        call_url = f"https://api.callmebot.com/start.php?user=@{tg_user}&text={urllib.parse.quote(msg)}&lang=en-US-Standard-B"
-        fetch_url(call_url)
-        print(f"[Call/CallMeBot] Telegram voice call dispatched!")
+    else:
+        print("[Call/Twilio] Skipping voice call (Twilio credentials/numbers not configured).")
 
 def dispatch_alerts(ticket):
     key = f"{ticket['platform']}_{ticket['title']}_{ticket.get('cinema', '')}_{ticket.get('showDate', '')}".lower()

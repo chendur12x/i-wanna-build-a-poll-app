@@ -212,14 +212,4 @@ async function sendAlert(env, ticket) {
       console.error('Twilio error:', e);
     }
   }
-
-  // 2. CallMeBot Free Telegram Voice Call
-  if (env.CALLMEBOT_TELEGRAM_USER) {
-    try {
-      const tg = env.CALLMEBOT_TELEGRAM_USER.replace('@', '').trim();
-      await fetch(`https://api.callmebot.com/start.php?user=@${tg}&text=${encodeURIComponent(spoken)}&lang=en-US-Standard-B`);
-    } catch (e) {
-      console.error('CallMeBot error:', e);
-    }
-  }
 }
