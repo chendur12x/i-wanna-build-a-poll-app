@@ -405,12 +405,7 @@ def poll_district():
     html = ""
     for u in explore_urls:
         try:
-            status, content = _botasaurus_get({
-                "url": u,
-                "headers": district_headers,
-                "timeout": CONFIG["TIMEOUT"],
-                "proxy": CONFIG.get("PROXY_URL") or None,
-            })
+            status, content = fetch_url(u, headers=district_headers)
             if status == 200 and len(content) > 500:
                 html = content
                 break
@@ -432,12 +427,7 @@ def poll_district():
     for slug in matched:
         movie_url = f"https://www.district.in/movies/{slug}"
         try:
-            status, m_html = _botasaurus_get({
-                "url": movie_url,
-                "headers": district_headers,
-                "timeout": CONFIG["TIMEOUT"],
-                "proxy": CONFIG.get("PROXY_URL") or None,
-            })
+            status, m_html = fetch_url(movie_url, headers=district_headers)
         except Exception:
             continue
         if status != 200:
