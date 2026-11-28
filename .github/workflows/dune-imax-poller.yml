@@ -40,8 +40,10 @@ jobs:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install Python dependencies (Botasaurus)
-        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Install Python dependencies (Botasaurus) and Xvfb
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+          python -m pip install --upgrade pip && pip install -r requirements.txt
 
       - name: Restore Deduplication State Cache
         uses: actions/cache@v4

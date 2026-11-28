@@ -137,9 +137,19 @@ def _botasaurus_get(req: Request, data):
     return resp.status_code, resp.text
 
 
-@browser(headless=True, block_images=True, create_error_logs=False, output=None)
+_IS_LINUX = sys.platform.startswith("linux")
+
+
+@browser(
+    enable_xvfb_virtual_display=_IS_LINUX,
+    block_images=True,
+    tiny_profile=True,
+    profile="arrakis_radar",
+    create_error_logs=False,
+    output=None,
+)
 def _botasaurus_browser_get(driver: Driver, data):
-    driver.google_get(data["url"])
+    driver.google_get(data["url"], bypass_cloudflare=True)
     html = driver.page_html or ""
     status = 200 if len(html) > 10000 else 403
     return status, html
@@ -530,9 +540,16 @@ def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
     }
 
 
-@browser(headless=True, block_images=True, create_error_logs=False, output=None)
+@browser(
+    enable_xvfb_virtual_display=_IS_LINUX,
+    block_images=True,
+    tiny_profile=True,
+    profile="arrakis_radar",
+    create_error_logs=False,
+    output=None,
+)
 def _botasaurus_bms_session(driver: Driver, data):
-    """Fetch all BMS venue URLs and any *16 date tabs in a single shared browser session."""
+    """Fetch all BMS venue URLs and any *16 date tabs using headful Chrome + browser fetch API."""
     keyword = data["keyword"]
     format_req = data["format_req"]
     results = []
@@ -540,14 +557,16 @@ def _botasaurus_bms_session(driver: Driver, data):
 
     for tgt in data["targets"]:
         if first:
-            driver.google_get(tgt["url"])
+            driver.google_get(tgt["url"], bypass_cloudflare=True)
+            html = driver.page_html or ""
+            status = 200 if len(html) > 10000 else 403
             first = False
         else:
             driver.short_random_sleep()
-            driver.get(tgt["url"])
+            resp = driver.requests.get(tgt["url"])
+            status = resp.status_code
+            html = resp.text or ""
 
-        html = driver.page_html or ""
-        status = 200 if len(html) > 10000 else 403
         stats = _extract_bms_show_stats(html, keyword, format_req) if status == 200 else None
         date_results = []
 
@@ -556,9 +575,9 @@ def _botasaurus_bms_session(driver: Driver, data):
                 dc = str(d.get("DateCode", ""))
                 if dc.endswith("16") and not d.get("isDisabled"):
                     driver.short_random_sleep()
-                    driver.get(f"{tgt['url']}/{dc}")
-                    d_html = driver.page_html or ""
-                    d_status = 200 if len(d_html) > 10000 else 403
+                    d_resp = driver.requests.get(f"{tgt['url']}/{dc}")
+                    d_status = d_resp.status_code
+                    d_html = d_resp.text or ""
                     d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
                     date_results.append({
                         "date_code": dc,
