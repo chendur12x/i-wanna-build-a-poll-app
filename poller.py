@@ -398,10 +398,22 @@ def poll_district():
     ]
     html = ""
     for u in explore_urls:
-        status, content = fetch_url(u)
-        if status == 200 and len(content) > 500:
-            html = content
-            break
+        default_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9"
+        }
+        req = urllib.request.Request(u, headers=default_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=CONFIG["TIMEOUT"]) as resp:
+                if resp.status == 200:
+                    content = resp.read().decode("utf-8", errors="ignore")
+                    if len(content) > 500:
+                        html = content
+                        break
+        except Exception as e:
+            print(f"{log_prefix} Warning fetching {u}: {e}")
+            continue
 
     if not html:
         print(f"{log_prefix} Could not reach district catalog.")
@@ -415,8 +427,17 @@ def poll_district():
     discoveries = []
     for slug in matched:
         movie_url = f"https://www.district.in/movies/{slug}"
-        status, m_html = fetch_url(movie_url)
-        if status != 200:
+        req_m = urllib.request.Request(movie_url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9"
+        })
+        try:
+            with urllib.request.urlopen(req_m, timeout=CONFIG["TIMEOUT"]) as resp_m:
+                if resp_m.status != 200:
+                    continue
+                m_html = resp_m.read().decode("utf-8", errors="ignore")
+        except Exception:
             continue
 
         title = re.sub(r'-movie-tickets.*$', '', slug).replace("-", " ").upper()
