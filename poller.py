@@ -17,6 +17,7 @@ import time
 import urllib.request
 import urllib.error
 from datetime import datetime
+from botasaurus.request import request, Request
 
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
 STATE_FILE = os.path.join(CACHE_DIR, "seen_shows.json")
@@ -118,6 +119,16 @@ def evaluate_show_eligibility(cinema_name, show_date, venue_details="", extra_co
         "date": show_date
     }
 
+@request(output=None, create_error_logs=False)
+def _botasaurus_get(req: Request, data):
+    resp = req.get(
+        data["url"],
+        headers=data.get("headers") or {},
+        timeout=data.get("timeout", CONFIG["TIMEOUT"]),
+    )
+    return resp.status_code, resp.text
+
+
 def fetch_url(url, headers=None, retries=0):
     default_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -126,12 +137,13 @@ def fetch_url(url, headers=None, retries=0):
     }
     if headers:
         default_headers.update(headers)
-    req = urllib.request.Request(url, headers=default_headers)
     try:
-        with urllib.request.urlopen(req, timeout=CONFIG["TIMEOUT"]) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as e:
-        return e.code, ""
+        status, text = _botasaurus_get({
+            "url": url,
+            "headers": default_headers,
+            "timeout": CONFIG["TIMEOUT"],
+        })
+        return status, text or ""
     except Exception as e:
         if retries < CONFIG["MAX_RETRIES"]:
             time.sleep((retries + 1) * 1.0)
@@ -425,6 +437,7 @@ def poll_bms():
     discoveries = []
     for tgt in targets:
         status, html = fetch_url(tgt["url"], headers=headers)
+        print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes)")
         if status != 200:
             continue
         has_movie = keyword in html.lower()
@@ -490,11 +503,23 @@ def test_alert():
     print("[Test] Completed simulated Rows A–G test alert.")
 
 if __name__ == "__main__":
+    loop_arg = next((a for a in sys.argv if a.startswith("--loop-minutes=")), None)
     if "--test-alert" in sys.argv:
         test_alert()
     elif "--once" in sys.argv:
         run_sweep()
         print("[Arrakis Radar] Single sweep completed.")
+    elif loop_arg:
+        loop_minutes = int(loop_arg.split("=", 1)[1])
+        end_time = time.time() + loop_minutes * 60
+        print(f"[Arrakis Radar] Starting {loop_minutes}-minute polling loop (interval: {CONFIG['POLL_INTERVAL_SECONDS']}s)...")
+        while time.time() < end_time:
+            run_sweep()
+            remaining = end_time - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(CONFIG["POLL_INTERVAL_SECONDS"], remaining))
+        print("[Arrakis Radar] Polling loop duration completed.")
     else:
         print(f"[Arrakis Radar] Starting background poller loop every {CONFIG['POLL_INTERVAL_SECONDS']}s...")
         while True:

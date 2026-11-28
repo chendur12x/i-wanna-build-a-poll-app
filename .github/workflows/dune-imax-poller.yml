@@ -34,10 +34,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js runtime
-        uses: actions/setup-node@v4
+      - name: Setup Python runtime
+        uses: actions/setup-python@v5
         with:
-          node-version: '20'
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python dependencies (Botasaurus)
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
 
       - name: Restore Deduplication State Cache
         uses: actions/cache@v4
@@ -67,10 +71,10 @@ jobs:
           mkdir -p .cache
           if [ "${{ inputs.test_alert }}" = "true" ]; then
             echo "[Workflow] Running simulated Rows A-G test alert..."
-            node poller.js --test-alert
+            python poller.py --test-alert
           fi
           echo "[Workflow] Starting guaranteed 5-minute polling loop (300 minutes / 60 sweeps)..."
-          node poller.js --loop-minutes=300
+          python poller.py --loop-minutes=300
 
       - name: Chain Next 5-Hour Polling Cycle (Zero-Gap Continuity)
         if: always()
