@@ -436,8 +436,11 @@ def _district_node_fetch(method, url, payload=None, headers=None):
     return 0, ""
 
 
-def _district_http(method, url, payload=None, headers=None):
-    """HTTP helper for District: tries urllib, then @request, then Node https.request on 403."""
+_CACHED_DISTRICT_PROXY = None
+
+
+def _district_http(method, url, payload=None, headers=None, proxy=None):
+    """HTTP helper for District: uses httpx (with proxy if given), urllib, then Node https.request on 403."""
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
@@ -447,6 +450,20 @@ def _district_http(method, url, payload=None, headers=None):
     }
     if headers:
         req_headers.update(headers)
+
+    use_proxy = proxy or CONFIG.get("PROXY_URL") or None
+    if use_proxy:
+        try:
+            import httpx
+            with httpx.Client(proxy=use_proxy, timeout=float(CONFIG["TIMEOUT"]), follow_redirects=True) as client:
+                if method == "POST":
+                    r = client.post(url, json=payload or {}, headers=req_headers)
+                else:
+                    r = client.get(url, headers=req_headers)
+                return r.status_code, r.text or ""
+        except Exception:
+            return 0, ""
+
     data_bytes = None
     if payload is not None:
         req_headers.setdefault("Content-Type", "application/json")
@@ -471,7 +488,74 @@ def _district_http(method, url, payload=None, headers=None):
     return status, text
 
 
-def _get_district_guest_token(device_id):
+def _find_working_flashproxy(test_url):
+    """Fetch Indian proxies from FlashProxy API and return (proxy_url, html) for the first working one."""
+    global _CACHED_DISTRICT_PROXY
+    import concurrent.futures
+    try:
+        import httpx
+    except ImportError:
+        return None, ""
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    if _CACHED_DISTRICT_PROXY:
+        try:
+            with httpx.Client(proxy=_CACHED_DISTRICT_PROXY, timeout=6.0, follow_redirects=True) as c:
+                r = c.get(test_url, headers=headers)
+                if r.status_code == 200 and "__NEXT_DATA__" in (r.text or ""):
+                    return _CACHED_DISTRICT_PROXY, r.text
+        except Exception:
+            pass
+        _CACHED_DISTRICT_PROXY = None
+
+    proxies = []
+    for q in ("country=IN&limit=1000", "country=IN&speed=2000&limit=1000"):
+        try:
+            req = urllib.request.Request(
+                f"https://www.flashproxy.com/api/proxies/txt?{q}",
+                headers={"User-Agent": headers["User-Agent"]},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                lines = resp.read().decode("utf-8", errors="ignore").splitlines()
+                proxies = [l.strip() for l in lines if l.strip().startswith(("http://", "socks5://"))]
+            if proxies:
+                break
+        except Exception:
+            continue
+
+    if not proxies:
+        print("[District/FlashProxy] No Indian proxies returned.")
+        return None, ""
+
+    print(f"[District/FlashProxy] Testing {min(len(proxies), 40)}/{len(proxies)} IN proxies...")
+
+    def _probe(p):
+        try:
+            with httpx.Client(proxy=p, timeout=6.0, follow_redirects=True) as c:
+                r = c.get(test_url, headers=headers)
+                if r.status_code == 200 and "__NEXT_DATA__" in (r.text or ""):
+                    return p, r.text
+        except Exception:
+            pass
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as ex:
+        for res in ex.map(_probe, proxies[:40]):
+            if res:
+                _CACHED_DISTRICT_PROXY = res[0]
+                print(f"[District/FlashProxy] Connected via {res[0]} (HTTP 200, {len(res[1])} bytes)")
+                return res[0], res[1]
+
+    print("[District/FlashProxy] No working IN proxy found in batch.")
+    return None, ""
+
+
+def _get_district_guest_token(device_id, proxy=None):
     try:
         status, text = _district_http(
             "POST",
@@ -482,6 +566,7 @@ def _get_district_guest_token(device_id):
                 "Origin": "https://www.district.in",
                 "Referer": "https://www.district.in/",
             },
+            proxy=proxy,
         )
         if status == 200 and text:
             return json.loads(text).get("token", {}).get("guest_token", "")
@@ -490,7 +575,7 @@ def _get_district_guest_token(device_id):
     return ""
 
 
-def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
+def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id, proxy=None):
     try:
         status, text = _district_http(
             "POST",
@@ -504,6 +589,7 @@ def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
                 "Origin": "https://www.district.in",
                 "Referer": "https://www.district.in/",
             },
+            proxy=proxy,
         )
         if status != 200 or not text:
             return []
@@ -762,16 +848,24 @@ def poll_district():
     for slug in matched:
         movie_url = f"https://www.district.in/movies/{slug}?fromdate=2026-12-16"
         browser_seat_maps = None
-        status, m_html = _district_http("GET", movie_url)
+        active_proxy = CONFIG.get("PROXY_URL") or None
+        status, m_html = _district_http("GET", movie_url, proxy=active_proxy)
         if status != 200 or not m_html:
-            print(f"{log_prefix} HTTP {status} for {movie_url}, launching CloakBrowser...")
-            c_res = _cloakbrowser_district_session(movie_url, device_id)
-            if c_res and c_res.get("status") == 200 and c_res.get("html"):
+            print(f"{log_prefix} HTTP {status} for {movie_url}, trying FlashProxy IN...")
+            fp_proxy, fp_html = _find_working_flashproxy(movie_url)
+            if fp_proxy and fp_html:
+                active_proxy = fp_proxy
                 status = 200
-                m_html = c_res["html"]
-                browser_seat_maps = c_res.get("seat_maps") or {}
+                m_html = fp_html
             else:
-                status, m_html = (c_res.get("status", 403) if c_res else 403), ""
+                print(f"{log_prefix} Launching CloakBrowser fallback...")
+                c_res = _cloakbrowser_district_session(movie_url, device_id)
+                if c_res and c_res.get("status") == 200 and c_res.get("html"):
+                    status = 200
+                    m_html = c_res["html"]
+                    browser_seat_maps = c_res.get("seat_maps") or {}
+                else:
+                    status, m_html = (c_res.get("status", 403) if c_res else 403), ""
 
         if status != 200 or not m_html:
             print(f"{log_prefix} Could not fetch {movie_url} (HTTP {status}).")
@@ -826,10 +920,10 @@ def poll_district():
                     open_seats_ag = browser_seat_maps.get(str(session.get("sid")), [])
                 else:
                     if not guest_token:
-                        guest_token = _get_district_guest_token(device_id)
+                        guest_token = _get_district_guest_token(device_id, proxy=active_proxy)
 
                     open_seats_ag = (
-                        _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id)
+                        _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id, proxy=active_proxy)
                         if guest_token else []
                     )
                 seat_preview = ", ".join(open_seats_ag) if open_seats_ag else "none"
