@@ -464,23 +464,9 @@ def _district_http(method, url, payload=None, headers=None):
         status = 0
 
     if status == 403 or status == 0:
-        if method == "GET":
-            try:
-                b_status, b_text = _botasaurus_get({
-                    "url": url,
-                    "headers": req_headers,
-                    "timeout": CONFIG["TIMEOUT"],
-                    "proxy": CONFIG.get("PROXY_URL") or None,
-                })
-                if b_status == 200:
-                    return b_status, b_text or ""
-                status = b_status or status
-            except Exception:
-                pass
-        if status in (403, 0):
-            n_status, n_text = _district_node_fetch(method, url, payload, req_headers)
-            if n_status:
-                return n_status, n_text
+        n_status, n_text = _district_node_fetch(method, url, payload, req_headers)
+        if n_status:
+            return n_status, n_text
 
     return status, text
 
@@ -541,7 +527,7 @@ def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
 
 
 def _cloakbrowser_district_session(movie_url, device_id):
-    """Fetch District movie page & seat maps using CloakBrowser (C++ patched stealth Chromium)."""
+    """Fetch District movie page & seat maps using CloakBrowser's full stealth features (headed Xvfb, humanize, C++ patches)."""
     license_key = CONFIG.get("CLOAKBROWSER_LICENSE_KEY") or os.getenv("CLOAKBROWSER_LICENSE_KEY", "").strip()
     key_file = os.path.expanduser("~/.cloakbrowser/license.key")
     if not license_key and not os.path.exists(key_file):
@@ -554,24 +540,102 @@ def _cloakbrowser_district_session(movie_url, device_id):
         print("[District/CloakBrowser] cloakbrowser package not installed.")
         return None
 
+    os.environ.setdefault("CLOAKBROWSER_SUPPRESS_FONT_WARNING", "1")
     proxy = CONFIG.get("PROXY_URL") or None
+    vdisplay = None
     browser = None
     try:
-        browser = cloak_launch(
-            headless=True if _IS_LINUX and not os.getenv("DISPLAY") else False,
-            proxy=proxy,
-            geoip=bool(proxy),
-            humanize=True,
-            license_key=license_key or None,
-        )
+        if _IS_LINUX and not os.getenv("DISPLAY"):
+            try:
+                from pyvirtualdisplay import Display
+                vdisplay = Display(visible=0, size=(1920, 1080))
+                vdisplay.start()
+            except Exception as e:
+                print(f"[District/CloakBrowser] Xvfb notice: {e}")
+
+        launch_kwargs = {
+            "headless": False if (_IS_LINUX and os.getenv("DISPLAY")) or not _IS_LINUX else True,
+            "stealth_args": True,
+            "humanize": True,
+            "human_preset": "default",
+            "license_key": license_key or None,
+        }
+        if proxy:
+            launch_kwargs["proxy"] = proxy
+            launch_kwargs["geoip"] = True
+        else:
+            launch_kwargs["timezone"] = "Asia/Kolkata"
+            launch_kwargs["locale"] = "en-IN"
+
+        browser = cloak_launch(**launch_kwargs)
         page = browser.new_page()
+
+        def _has_data(h):
+            return bool(h and "__NEXT_DATA__" in h and len(h) > 10000)
+
+        def _diag(label, h, code):
+            t_m = re.search(r'<title[^>]*>(.*?)</title>', h or "", re.S | re.I)
+            title = re.sub(r'\s+', ' ', t_m.group(1)).strip()[:60] if t_m else "none"
+            print(f"[District/CloakBrowser] {label} -> status={code} len={len(h or '')} title='{title}'")
+
+        html = ""
+        http_status = 403
+
+        # Strategy 1: Direct goto (headed + C++ stealth + humanize)
         resp = page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
-        http_status = resp.status if resp else 0
         page.wait_for_timeout(2000)
-        html = page.content() or ""
-        t_m = re.search(r'<title[^>]*>(.*?)</title>', html, re.S | re.I)
-        title = re.sub(r'\s+', ' ', t_m.group(1)).strip()[:60] if t_m else "none"
-        print(f"[District/CloakBrowser] goto -> status={http_status} len={len(html)} title='{title}'")
+        h1 = page.content() or ""
+        c1 = resp.status if resp else 0
+        _diag("S1 direct goto", h1, c1)
+        if c1 == 200 and _has_data(h1):
+            html, http_status = h1, 200
+
+        # Strategy 2: Warm up homepage -> humanized mouse/scroll -> navigate with referer
+        if http_status != 200:
+            r_home = page.goto("https://www.district.in/", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(1500)
+            try:
+                page.mouse.move(420, 310)
+                page.mouse.wheel(0, 300)
+                page.wait_for_timeout(1000)
+            except Exception:
+                pass
+            _diag("S2a home", page.content() or "", r_home.status if r_home else 0)
+            r2 = page.goto(movie_url, referer="https://www.district.in/movies/chennai", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(2000)
+            h2 = page.content() or ""
+            c2 = r2.status if r2 else 0
+            _diag("S2b goto w/ referer", h2, c2)
+            if c2 == 200 and _has_data(h2):
+                html, http_status = h2, 200
+
+        # Strategy 3: In-page fetch from browser context
+        if http_status != 200:
+            try:
+                f_res = page.evaluate("""async (u) => {
+                    try {
+                        const r = await fetch(u, { credentials: 'include' });
+                        return { status: r.status, body: await r.text() };
+                    } catch (e) { return { status: 0, body: '' }; }
+                }""", movie_url) or {}
+                c3 = int(f_res.get("status", 0))
+                h3 = f_res.get("body", "")
+                _diag("S3 in-page fetch", h3, c3)
+                if c3 == 200 and _has_data(h3):
+                    html, http_status = h3, 200
+            except Exception as e:
+                print(f"[District/CloakBrowser] S3 error: {e}")
+
+        # Strategy 4: Playwright page.request.get (browser network stack)
+        if http_status != 200:
+            try:
+                r4 = page.request.get(movie_url)
+                h4 = r4.text() or ""
+                _diag("S4 page.request.get", h4, r4.status)
+                if r4.status == 200 and _has_data(h4):
+                    html, http_status = h4, 200
+            except Exception as e:
+                print(f"[District/CloakBrowser] S4 error: {e}")
 
         if http_status != 200 or "__NEXT_DATA__" not in html:
             return {"status": http_status or 403, "html": "", "seat_maps": {}}
@@ -657,184 +721,11 @@ def _cloakbrowser_district_session(movie_url, device_id):
                 browser.close()
             except Exception:
                 pass
-
-
-@browser(
-    enable_xvfb_virtual_display=_IS_LINUX,
-    block_images=False,
-    tiny_profile=True,
-    profile="arrakis_district",
-    create_error_logs=False,
-    output=None,
-)
-def _botasaurus_district_session(driver: Driver, data):
-    """Try multiple Botasaurus browser methods for District and log what works."""
-    movie_url = data["movie_url"]
-    device_id = data["device_id"]
-
-    def _has_data(h):
-        return bool(h and "__NEXT_DATA__" in h and len(h) > 10000)
-
-    def _diag(label, h, code=None):
-        t_m = re.search(r'<title[^>]*>(.*?)</title>', h or "", re.S | re.I)
-        title = re.sub(r'\s+', ' ', t_m.group(1)).strip()[:60] if t_m else "none"
-        print(f"[District/Botasaurus] {label} -> status={code} len={len(h or '')} title='{title}'")
-
-    html = ""
-    status = 403
-
-    # Method 1: google_get with bypass_cloudflare=True
-    try:
-        driver.google_get(movie_url, bypass_cloudflare=True)
-        driver.sleep(2)
-        h1 = driver.page_html or ""
-        _diag("M1 google_get", h1, 200 if _has_data(h1) else 403)
-        if _has_data(h1):
-            html, status = h1, 200
-    except Exception as e:
-        print(f"[District/Botasaurus] M1 error: {e}")
-
-    # Method 2: driver.requests.get inside solved browser session
-    if status != 200:
-        try:
-            driver.short_random_sleep()
-            r2 = driver.requests.get(movie_url)
-            h2 = r2.text or ""
-            _diag("M2 requests.get", h2, r2.status_code)
-            if r2.status_code == 200 and _has_data(h2):
-                html, status = h2, 200
-        except Exception as e:
-            print(f"[District/Botasaurus] M2 error: {e}")
-
-    # Method 3: direct driver.get + detect_and_bypass_cloudflare
-    if status != 200:
-        try:
-            driver.get(movie_url, bypass_cloudflare=True)
-            driver.sleep(2)
+        if vdisplay:
             try:
-                driver.detect_and_bypass_cloudflare()
+                vdisplay.stop()
             except Exception:
                 pass
-            h3 = driver.page_html or ""
-            _diag("M3 direct get+bypass", h3, 200 if _has_data(h3) else 403)
-            if _has_data(h3):
-                html, status = h3, 200
-        except Exception as e:
-            print(f"[District/Botasaurus] M3 error: {e}")
-
-    # Method 4: human_mode + homepage first -> get_via_this_page / in-page fetch
-    if status != 200:
-        try:
-            driver.enable_human_mode()
-            driver.get("https://www.district.in/movies/chennai", bypass_cloudflare=True)
-            driver.sleep(2)
-            h_home = driver.page_html or ""
-            _diag("M4a home", h_home, 200 if len(h_home) > 10000 else 403)
-            driver.get_via_this_page(movie_url)
-            driver.sleep(2)
-            h4 = driver.page_html or ""
-            _diag("M4b get_via_this_page", h4, 200 if _has_data(h4) else 403)
-            if _has_data(h4):
-                html, status = h4, 200
-            else:
-                h5 = driver.run_js(f"""
-                    return (async () => {{
-                        try {{
-                            const r = await fetch({json.dumps(movie_url)});
-                            return r.status + ':::' + await r.text();
-                        }} catch (e) {{ return '0:::'; }}
-                    }})();
-                """) or "0:::"
-                f_code, f_body = h5.split(":::", 1) if ":::" in h5 else ("0", "")
-                _diag("M5 in-page fetch", f_body, f_code)
-                if f_code == "200" and _has_data(f_body):
-                    html, status = f_body, 200
-        except Exception as e:
-            print(f"[District/Botasaurus] M4/M5 error: {e}")
-
-    if status != 200 or "__NEXT_DATA__" not in html:
-        return {"status": status, "html": "", "seat_maps": {}}
-
-    # Extract sessions needing seat-map checks so we can fetch them inside Chrome's context
-    seat_maps = {}
-    m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S)
-    if m_next:
-        try:
-            parsed_next = json.loads(m_next.group(1))
-            movies_state = parsed_next.get("props", {}).get("pageProps", {}).get("initialState", {}).get("movies", {})
-            sess_obj = next(iter((movies_state.get("movieSessions") or {}).values()), None)
-            if sess_obj and sess_obj.get("searchDate") == "2026-12-16":
-                page_data = sess_obj.get("pageData") or {}
-                cinemas = (page_data.get("nearbyCinemas") or []) + (page_data.get("farCinemas") or [])
-                target_cinemas = [
-                    c for c in cinemas
-                    if re.search(r'palazzo|nexus vijaya|luxe|phoenix market city|jazz cinemas', c.get("cinemaInfo", {}).get("name", ""), re.I)
-                ]
-                sessions_to_check = []
-                for c in target_cinemas:
-                    for s in c.get("sessions") or []:
-                        total_avail = sum((a.get("sAvail") or 0) for a in (s.get("areas") or []))
-                        if total_avail > 0 and s.get("cid") and s.get("sid"):
-                            sessions_to_check.append({"cid": int(s["cid"]), "sid": str(s["sid"])})
-
-                if sessions_to_check:
-                    seat_maps = driver.run_js(f"""
-                        return (async () => {{
-                            const deviceId = {json.dumps(device_id)};
-                            const sessions = {json.dumps(sessions_to_check)};
-                            const out = {{}};
-                            let guestToken = '';
-                            try {{
-                                const r1 = await fetch('/gw/auth/skip_login', {{
-                                    method: 'POST',
-                                    headers: {{ 'Content-Type': 'application/json', 'x-device-id': deviceId }},
-                                    body: '{{}}'
-                                }});
-                                if (r1.ok) {{
-                                    const d1 = await r1.json();
-                                    guestToken = (d1.token && d1.token.guest_token) || '';
-                                }}
-                            }} catch (e) {{}}
-                            if (!guestToken) return out;
-                            const desired = new Set(['A','B','C','D','E','F','G']);
-                            for (const s of sessions) {{
-                                try {{
-                                    const r2 = await fetch('/gw/consumer/movies/v1/select-seat', {{
-                                        method: 'POST',
-                                        headers: {{
-                                            'Content-Type': 'application/json',
-                                            'x-guest-token': guestToken,
-                                            'x-access-token': guestToken,
-                                            'x-device-id': deviceId,
-                                            'x-app-type': 'ed_web'
-                                        }},
-                                        body: JSON.stringify({{ cinemaId: s.cid, sessionId: s.sid }})
-                                    }});
-                                    if (!r2.ok) continue;
-                                    const d2 = await r2.json();
-                                    const areas = (d2.seatLayout && d2.seatLayout.colAreas && d2.seatLayout.colAreas.objArea) || [];
-                                    const openSeats = [];
-                                    for (const area of areas) {{
-                                        for (const row of (area.objRow || [])) {{
-                                            const rowId = String(row.PhyRowId || '').trim().toUpperCase();
-                                            if (!desired.has(rowId)) continue;
-                                            for (const seat of (row.objSeat || [])) {{
-                                                if (String(seat.SeatStatus) === '0') {{
-                                                    openSeats.push(rowId + (seat.displaySeatNumber || seat.seatNumber || ''));
-                                                }}
-                                            }}
-                                        }}
-                                    }}
-                                    out[s.sid] = openSeats;
-                                }} catch (e) {{}}
-                            }}
-                            return out;
-                        }})();
-                    """) or {}
-        except Exception:
-            pass
-
-    return {"status": status, "html": html, "seat_maps": seat_maps}
 
 
 def poll_district():
@@ -873,22 +764,14 @@ def poll_district():
         browser_seat_maps = None
         status, m_html = _district_http("GET", movie_url)
         if status != 200 or not m_html:
-            print(f"{log_prefix} HTTP {status} on @request for {movie_url}, trying CloakBrowser...")
+            print(f"{log_prefix} HTTP {status} for {movie_url}, launching CloakBrowser...")
             c_res = _cloakbrowser_district_session(movie_url, device_id)
             if c_res and c_res.get("status") == 200 and c_res.get("html"):
                 status = 200
                 m_html = c_res["html"]
                 browser_seat_maps = c_res.get("seat_maps") or {}
             else:
-                print(f"{log_prefix} Switching to @browser session...")
-                try:
-                    b_res = _botasaurus_district_session({"movie_url": movie_url, "device_id": device_id})
-                    status = b_res.get("status", 0)
-                    m_html = b_res.get("html", "")
-                    browser_seat_maps = b_res.get("seat_maps") or {}
-                except Exception as e:
-                    print(f"{log_prefix} @browser session error: {e}")
-                    status, m_html = 0, ""
+                status, m_html = (c_res.get("status", 403) if c_res else 403), ""
 
         if status != 200 or not m_html:
             print(f"{log_prefix} Could not fetch {movie_url} (HTTP {status}).")
