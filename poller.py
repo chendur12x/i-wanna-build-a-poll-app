@@ -140,47 +140,6 @@ def _botasaurus_get(req: Request, data):
 
 _IS_LINUX = sys.platform.startswith("linux")
 
-
-@browser(
-    enable_xvfb_virtual_display=_IS_LINUX,
-    block_images=True,
-    tiny_profile=True,
-    profile="arrakis_radar",
-    create_error_logs=False,
-    output=None,
-)
-def _botasaurus_browser_get(driver: Driver, data):
-    driver.google_get(data["url"], bypass_cloudflare=True)
-    html = driver.page_html or ""
-    status = 200 if len(html) > 10000 else 403
-    return status, html
-
-
-def fetch_url(url, headers=None, retries=0):
-    default_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9"
-    }
-    if headers:
-        default_headers.update(headers)
-    try:
-        status, text = _botasaurus_get({
-            "url": url,
-            "headers": default_headers,
-            "timeout": CONFIG["TIMEOUT"],
-            "proxy": CONFIG.get("PROXY_URL") or None,
-        })
-        if status == 403:
-            print(f"[Botasaurus] HTTP 403 on @request for {url}, falling back to headless @browser...")
-            status, text = _botasaurus_browser_get({"url": url})
-        return status, text or ""
-    except Exception as e:
-        if retries < CONFIG["MAX_RETRIES"]:
-            time.sleep((retries + 1) * 1.0)
-            return fetch_url(url, headers=headers, retries=retries + 1)
-        return 0, str(e)
-
 def post_json(url, json_data, headers=None):
     req_headers = {"Content-Type": "application/json"}
     if headers:
@@ -360,7 +319,12 @@ def send_voice_call(ticket):
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=12) as resp:
-                print(f"[Call/Twilio] Phone call placed! Status: {resp.status}")
+                resp_body = resp.read().decode("utf-8", errors="ignore")
+                try:
+                    call_info = json.loads(resp_body)
+                    print(f"[Call/Twilio] Phone call placed! Status: {resp.status} | SID: {call_info.get('sid')} | State: {call_info.get('status')}")
+                except Exception:
+                    print(f"[Call/Twilio] Phone call placed! Status: {resp.status}")
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             print(f"[Call/Twilio] Phone call failed: HTTP {e.code} {e.reason} - {err_body}")
@@ -381,66 +345,18 @@ def dispatch_alerts(ticket):
 
     print(f"\n🚨🚨🚨 [TICKETS DETECTED: {ticket.get('badge')}] 🚨🚨🚨")
     print(json.dumps(ticket, indent=2))
-    send_telegram(ticket)
-    send_discord(ticket)
-    send_ntfy(ticket)
-    send_voice_call(ticket)
+    for fn in (send_telegram, send_discord, send_ntfy, send_voice_call):
+        try:
+            fn(ticket)
+        except Exception as e:
+            print(f"[Alert] {fn.__name__} unexpected error: {e}")
     return True
-
-def _district_node_fetch(method, url, payload=None, headers=None):
-    """Fallback using Node.js https.request (matches poller.js Run #35 transport)."""
-    import shutil
-    import subprocess
-    if not shutil.which("node"):
-        return 0, ""
-    req_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
-    }
-    if headers:
-        req_headers.update(headers)
-    body_str = json.dumps(payload) if payload is not None else ""
-    if payload is not None:
-        req_headers.setdefault("Content-Type", "application/json")
-        req_headers["Content-Length"] = str(len(body_str.encode("utf-8")))
-    js_code = (
-        "const https=require('https');const u=new URL(process.argv[1]);"
-        "const h=JSON.parse(process.argv[2]);const m=process.argv[3];const b=process.argv[4];"
-        "const r=https.request({hostname:u.hostname,path:u.pathname+u.search,method:m,headers:h,timeout:12000},"
-        "res=>{if(res.statusCode>=300&&res.statusCode<400&&res.headers.location){"
-        "console.log(JSON.stringify({status:res.statusCode,loc:res.headers.location,data:''}));return;}"
-        "let d='';res.on('data',c=>d+=c);res.on('end',()=>console.log(JSON.stringify({status:res.statusCode,data:d})));});"
-        "r.on('error',e=>console.log(JSON.stringify({status:0,data:e.message})));"
-        "r.on('timeout',()=>{r.destroy();console.log(JSON.stringify({status:0,data:'timeout'}));});"
-        "if(b)r.write(b);r.end();"
-    )
-    try:
-        proc = subprocess.run(
-            ["node", "-e", js_code, url, json.dumps(req_headers), method, body_str],
-            capture_output=True, text=True, timeout=CONFIG["TIMEOUT"] + 5
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            res = json.loads(proc.stdout.strip())
-            if res.get("loc") and res["status"] in (301, 302, 303, 307, 308):
-                loc = res["loc"]
-                if not loc.startswith("http"):
-                    from urllib.parse import urljoin
-                    loc = urljoin(url, loc)
-                return _district_node_fetch(method, loc, payload, headers)
-            return int(res.get("status", 0)), res.get("data", "")
-    except Exception:
-        pass
-    return 0, ""
-
 
 _CACHED_DISTRICT_PROXY = None
 
 
 def _district_http(method, url, payload=None, headers=None, proxy=None):
-    """HTTP helper for District: uses httpx (with proxy if given), urllib, then Node https.request on 403."""
+    """HTTP helper for District: uses httpx (with proxy if given) or urllib."""
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
@@ -469,27 +385,18 @@ def _district_http(method, url, payload=None, headers=None, proxy=None):
         req_headers.setdefault("Content-Type", "application/json")
         data_bytes = json.dumps(payload).encode("utf-8")
 
-    status, text = 0, ""
     try:
         req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
         with urllib.request.urlopen(req, timeout=CONFIG["TIMEOUT"]) as resp:
-            status = resp.status
-            text = resp.read().decode("utf-8", errors="ignore")
+            return resp.status, resp.read().decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as e:
-        status = e.code
+        return e.code, ""
     except Exception:
-        status = 0
-
-    if status == 403 or status == 0:
-        n_status, n_text = _district_node_fetch(method, url, payload, req_headers)
-        if n_status:
-            return n_status, n_text
-
-    return status, text
+        return 0, ""
 
 
-def _find_working_flashproxy(test_url):
-    """Fetch Indian proxies from FlashProxy API and return (proxy_url, html) for the first working one."""
+def _find_working_flashproxy(test_url, marker="__NEXT_DATA__", extra_headers=None):
+    """Fetch Indian proxies from FlashProxy JSON API and return (proxy_url, html) for the first working one."""
     global _CACHED_DISTRICT_PROXY
     import concurrent.futures
     try:
@@ -502,12 +409,14 @@ def _find_working_flashproxy(test_url):
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
+    if extra_headers:
+        headers.update(extra_headers)
 
     if _CACHED_DISTRICT_PROXY:
         try:
             with httpx.Client(proxy=_CACHED_DISTRICT_PROXY, timeout=6.0, follow_redirects=True) as c:
                 r = c.get(test_url, headers=headers)
-                if r.status_code == 200 and "__NEXT_DATA__" in (r.text or ""):
+                if r.status_code == 200 and marker in (r.text or ""):
                     return _CACHED_DISTRICT_PROXY, r.text
         except Exception:
             pass
@@ -530,19 +439,19 @@ def _find_working_flashproxy(test_url):
             valid.sort(key=lambda p: (-int(p.get("uptime_percent") or 0), int(p.get("speed_ms") or 99999)))
             proxies = [f"{p['protocol'].lower()}://{p['ip']}:{p['port']}" for p in valid]
     except Exception as e:
-        print(f"[District/FlashProxy] JSON fetch error: {e}")
+        print(f"[FlashProxy] JSON fetch error: {e}")
 
     if not proxies:
-        print("[District/FlashProxy] No Indian proxies returned.")
+        print("[FlashProxy] No Indian proxies returned.")
         return None, ""
 
-    print(f"[District/FlashProxy] Testing {min(len(proxies), 40)}/{len(proxies)} IN proxies...")
+    print(f"[FlashProxy] Testing {min(len(proxies), 40)}/{len(proxies)} IN proxies...")
 
     def _probe(p):
         try:
             with httpx.Client(proxy=p, timeout=6.0, follow_redirects=True) as c:
                 r = c.get(test_url, headers=headers)
-                if r.status_code == 200 and "__NEXT_DATA__" in (r.text or ""):
+                if r.status_code == 200 and marker in (r.text or ""):
                     return p, r.text
         except Exception:
             pass
@@ -552,10 +461,10 @@ def _find_working_flashproxy(test_url):
         for res in ex.map(_probe, proxies[:40]):
             if res:
                 _CACHED_DISTRICT_PROXY = res[0]
-                print(f"[District/FlashProxy] Connected via {res[0]} (HTTP 200, {len(res[1])} bytes)")
+                print(f"[FlashProxy] Connected via {res[0]} (HTTP 200, {len(res[1])} bytes)")
                 return res[0], res[1]
 
-    print("[District/FlashProxy] No working IN proxy found in batch.")
+    print("[FlashProxy] No working IN proxy found in batch.")
     return None, ""
 
 
@@ -1278,15 +1187,66 @@ def poll_bms():
             "keyword": keyword,
             "format_req": format_req,
         })
-        for res in session_results:
-            _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
-            for dr in res["date_results"]:
-                _process_bms_stats(res["target"], dr["status"], dr["len"], dr["stats"], keyword, city, discoveries, label=dr["date_code"])
+        any_ok = any(r["status"] == 200 for r in session_results)
+        if any_ok:
+            for res in session_results:
+                _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
+                for dr in res["date_results"]:
+                    _process_bms_stats(res["target"], dr["status"], dr["len"], dr["stats"], keyword, city, discoveries, label=dr["date_code"])
+            return discoveries
+
+        # All BMS @browser checks failed — fall back to FlashProxy IN proxy
+        print(f"{log_prefix} All @browser checks failed, trying FlashProxy IN proxy...")
+        fp_proxy, fp_html = _find_working_flashproxy(targets[0]["url"], marker="__INITIAL_STATE__", extra_headers=headers)
+        if not fp_proxy:
+            for res in session_results:
+                _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
+            return discoveries
+
+        import httpx
+        req_hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            **headers,
+        }
+        with httpx.Client(proxy=fp_proxy, timeout=float(CONFIG["TIMEOUT"]), follow_redirects=True) as client:
+            for idx, tgt in enumerate(targets):
+                if idx == 0:
+                    status, html = 200, fp_html
+                else:
+                    try:
+                        r = client.get(tgt["url"], headers=req_hdrs)
+                        status, html = r.status_code, r.text or ""
+                    except Exception:
+                        status, html = 0, ""
+                stats = _extract_bms_show_stats(html, keyword, format_req) if status == 200 else None
+                _process_bms_stats(tgt, status, len(html), stats, keyword, city, discoveries)
+                if stats:
+                    for d in stats["show_dates"]:
+                        dc = str(d.get("DateCode", ""))
+                        if dc.endswith("16") and not d.get("isDisabled"):
+                            try:
+                                dr = client.get(f"{tgt['url']}/{dc}", headers=req_hdrs)
+                                d_status, d_html = dr.status_code, dr.text or ""
+                            except Exception:
+                                d_status, d_html = 0, ""
+                            d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
+                            _process_bms_stats(tgt, d_status, len(d_html), d_stats, keyword, city, discoveries, label=dc)
         return discoveries
 
     # Fast @request path (when not blocked)
+    req_hdrs = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        **headers,
+    }
     for idx, tgt in enumerate(targets):
-        status, html = (probe_status, probe_html) if idx == 0 else fetch_url(tgt["url"], headers=headers)
+        if idx == 0:
+            status, html = probe_status, probe_html
+        else:
+            status, html = _botasaurus_get({"url": tgt["url"], "headers": req_hdrs, "timeout": CONFIG["TIMEOUT"], "proxy": CONFIG.get("PROXY_URL") or None})
         if status != 200:
             print(f"{log_prefix} {tgt['name']} -> HTTP {status} ({len(html)} bytes)")
             continue
@@ -1296,24 +1256,34 @@ def poll_bms():
             for d in stats["show_dates"]:
                 dc = str(d.get("DateCode", ""))
                 if dc.endswith("16") and not d.get("isDisabled"):
-                    d_status, d_html = fetch_url(f"{tgt['url']}/{dc}", headers=headers)
+                    d_status, d_html = _botasaurus_get({"url": f"{tgt['url']}/{dc}", "headers": req_hdrs, "timeout": CONFIG["TIMEOUT"], "proxy": CONFIG.get("PROXY_URL") or None})
                     d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
                     _process_bms_stats(tgt, d_status, len(d_html), d_stats, keyword, city, discoveries, label=dc)
 
     return discoveries
 
 def run_sweep():
+    sweep_start = time.time()
     print(f"\n========================================================")
     print(f"[Arrakis Radar] Rows A–G Sweep Started at {datetime.now().strftime('%H:%M:%S')}")
     print(f"Rule: ONLY Desired Rows A–G (Elite ₹508.34) at Palazzo & Luxe on 16th (Checked every sweep)")
     print(f"Active Persisted State Keys: {len(NOTIFIED_KEYS)}")
     print(f"========================================================")
 
-    res_district = poll_district()
+    bms_t0 = time.time()
     res_bms = poll_bms()
-    all_res = res_district + res_bms
+    print(f"[BookMyShow] Sweep completed in {int((time.time() - bms_t0) * 1000)}ms | Open A–G matches: {len(res_bms)}")
+
+    dist_t0 = time.time()
+    res_district = poll_district()
+    print(f"[District] Sweep completed in {int((time.time() - dist_t0) * 1000)}ms | Open A–G matches: {len(res_district)}")
+
+    all_res = res_bms + res_district
+    total_ms = int((time.time() - sweep_start) * 1000)
     if not all_res:
-        print("[Arrakis Radar] No open seats in Desired Rows A–G yet. Standing by...")
+        print(f"[Arrakis Radar] Sweep finished in {total_ms}ms — no open seats in Desired Rows A–G yet. Standing by...")
+    else:
+        print(f"[Arrakis Radar] ✅ Sweep finished in {total_ms}ms — {len(all_res)} Desired Rows A–G match(es) detected!")
 
     send_ntfy_heartbeat(len(all_res))
     return all_res
