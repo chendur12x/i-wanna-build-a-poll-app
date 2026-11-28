@@ -193,12 +193,12 @@ async function sendAlert(env, ticket) {
   // 1. Twilio Voice Call
   if (env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN && env.TWILIO_FROM_NUMBER && env.TO_PHONE_NUMBER) {
     try {
-      const twiml = `<Response><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${spoken}</Say><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${spoken}</Say></Response>`;
       const auth = btoa(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`);
       const body = new URLSearchParams({
         To: env.TO_PHONE_NUMBER,
         From: env.TWILIO_FROM_NUMBER,
-        Twiml: twiml
+        Url: 'https://chendur12x.github.io/i-wanna-build-a-poll-app/twiml.xml',
+        Method: 'GET'
       });
       await fetch(`https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Calls.json`, {
         method: 'POST',

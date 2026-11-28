@@ -299,7 +299,6 @@ def send_voice_call(ticket):
 
     if sid and token and from_num and to_num:
         print(f"[Call/Twilio] 📞 Initiating phone call to {to_num}...")
-        twiml = f"<Response><Pause length='1'/><Say voice='Polly.Aditi' language='en-IN'>{msg}</Say><Pause length='1'/><Say voice='Polly.Aditi' language='en-IN'>{msg}</Say></Response>"
         import base64
         import urllib.parse
         auth_str = base64.b64encode(f"{sid}:{token}".encode("utf-8")).decode("utf-8")
@@ -310,7 +309,8 @@ def send_voice_call(ticket):
         data = urllib.parse.urlencode({
             "To": to_num,
             "From": from_num,
-            "Twiml": twiml
+            "Url": "https://chendur12x.github.io/i-wanna-build-a-poll-app/twiml.xml",
+            "Method": "GET"
         }).encode("utf-8")
         url = f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Calls.json"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")

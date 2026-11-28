@@ -506,12 +506,12 @@ async function sendVoiceCallAlert(ticketInfo) {
 
   console.log(`[Call/Twilio] 📞 Dialing cellular phone call to ${config.TO_PHONE_NUMBER}...`);
   try {
-    const twiml = `<Response><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${safeSpoken}</Say><Pause length="1"/><Say voice="Polly.Aditi" language="en-IN">${safeSpoken}</Say></Response>`;
     const authHeader = 'Basic ' + Buffer.from(`${config.TWILIO_ACCOUNT_SID}:${config.TWILIO_AUTH_TOKEN}`).toString('base64');
     const params = new URLSearchParams({
       To: config.TO_PHONE_NUMBER,
       From: config.TWILIO_FROM_NUMBER,
-      Twiml: twiml
+      Url: 'https://chendur12x.github.io/i-wanna-build-a-poll-app/twiml.xml',
+      Method: 'GET'
     });
 
     const url = `https://api.twilio.com/2010-04-01/Accounts/${config.TWILIO_ACCOUNT_SID}/Calls.json`;

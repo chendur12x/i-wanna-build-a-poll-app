@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Pause length="1"/>
+  <Say voice="alice" language="en-IN">Urgent ticket alert! Desired rows A to G tickets have just opened at Palazzo or Luxe IMAX for the 16th show! Open BookMyShow or District and book immediately!</Say>
+  <Pause length="1"/>
+  <Say voice="alice" language="en-IN">Urgent ticket alert! Desired rows A to G tickets have just opened at Palazzo or Luxe IMAX for the 16th show! Book now!</Say>
+</Response>
