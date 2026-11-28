@@ -539,6 +539,113 @@ def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
         return []
 
 
+@browser(
+    enable_xvfb_virtual_display=_IS_LINUX,
+    block_images=True,
+    tiny_profile=True,
+    profile="arrakis_radar",
+    create_error_logs=False,
+    output=None,
+)
+def _botasaurus_district_session(driver: Driver, data):
+    """Fetch District movie page & seat maps using headful Chrome + google_get + in-browser fetch."""
+    movie_url = data["movie_url"]
+    device_id = data["device_id"]
+
+    driver.google_get(movie_url, bypass_cloudflare=True)
+    html = driver.page_html or ""
+    status = 200 if ("__NEXT_DATA__" in html and len(html) > 10000) else 403
+    if status == 403:
+        driver.short_random_sleep()
+        resp = driver.requests.get(movie_url)
+        status = resp.status_code
+        html = resp.text or ""
+
+    if status != 200 or "__NEXT_DATA__" not in html:
+        return {"status": status, "html": "", "seat_maps": {}}
+
+    # Extract sessions needing seat-map checks so we can fetch them inside Chrome's context
+    seat_maps = {}
+    m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S)
+    if m_next:
+        try:
+            parsed_next = json.loads(m_next.group(1))
+            movies_state = parsed_next.get("props", {}).get("pageProps", {}).get("initialState", {}).get("movies", {})
+            sess_obj = next(iter((movies_state.get("movieSessions") or {}).values()), None)
+            if sess_obj and sess_obj.get("searchDate") == "2026-12-16":
+                page_data = sess_obj.get("pageData") or {}
+                cinemas = (page_data.get("nearbyCinemas") or []) + (page_data.get("farCinemas") or [])
+                target_cinemas = [
+                    c for c in cinemas
+                    if re.search(r'palazzo|nexus vijaya|luxe|phoenix market city|jazz cinemas', c.get("cinemaInfo", {}).get("name", ""), re.I)
+                ]
+                sessions_to_check = []
+                for c in target_cinemas:
+                    for s in c.get("sessions") or []:
+                        total_avail = sum((a.get("sAvail") or 0) for a in (s.get("areas") or []))
+                        if total_avail > 0 and s.get("cid") and s.get("sid"):
+                            sessions_to_check.append({"cid": int(s["cid"]), "sid": str(s["sid"])})
+
+                if sessions_to_check:
+                    seat_maps = driver.run_js(f"""
+                        return (async () => {{
+                            const deviceId = {json.dumps(device_id)};
+                            const sessions = {json.dumps(sessions_to_check)};
+                            const out = {{}};
+                            let guestToken = '';
+                            try {{
+                                const r1 = await fetch('/gw/auth/skip_login', {{
+                                    method: 'POST',
+                                    headers: {{ 'Content-Type': 'application/json', 'x-device-id': deviceId }},
+                                    body: '{{}}'
+                                }});
+                                if (r1.ok) {{
+                                    const d1 = await r1.json();
+                                    guestToken = (d1.token && d1.token.guest_token) || '';
+                                }}
+                            }} catch (e) {{}}
+                            if (!guestToken) return out;
+                            const desired = new Set(['A','B','C','D','E','F','G']);
+                            for (const s of sessions) {{
+                                try {{
+                                    const r2 = await fetch('/gw/consumer/movies/v1/select-seat', {{
+                                        method: 'POST',
+                                        headers: {{
+                                            'Content-Type': 'application/json',
+                                            'x-guest-token': guestToken,
+                                            'x-access-token': guestToken,
+                                            'x-device-id': deviceId,
+                                            'x-app-type': 'ed_web'
+                                        }},
+                                        body: JSON.stringify({{ cinemaId: s.cid, sessionId: s.sid }})
+                                    }});
+                                    if (!r2.ok) continue;
+                                    const d2 = await r2.json();
+                                    const areas = (d2.seatLayout && d2.seatLayout.colAreas && d2.seatLayout.colAreas.objArea) || [];
+                                    const openSeats = [];
+                                    for (const area of areas) {{
+                                        for (const row of (area.objRow || [])) {{
+                                            const rowId = String(row.PhyRowId || '').trim().toUpperCase();
+                                            if (!desired.has(rowId)) continue;
+                                            for (const seat of (row.objSeat || [])) {{
+                                                if (String(seat.SeatStatus) === '0') {{
+                                                    openSeats.push(rowId + (seat.displaySeatNumber || seat.seatNumber || ''));
+                                                }}
+                                            }}
+                                        }}
+                                    }}
+                                    out[s.sid] = openSeats;
+                                }} catch (e) {{}}
+                            }}
+                            return out;
+                        }})();
+                    """) or {}
+        except Exception:
+            pass
+
+    return {"status": status, "html": html, "seat_maps": seat_maps}
+
+
 def poll_district():
     log_prefix = "[District]"
     start = time.time()
@@ -572,7 +679,19 @@ def poll_district():
 
     for slug in matched:
         movie_url = f"https://www.district.in/movies/{slug}?fromdate=2026-12-16"
+        browser_seat_maps = None
         status, m_html = _district_http("GET", movie_url)
+        if status != 200 or not m_html:
+            print(f"{log_prefix} HTTP {status} on @request for {movie_url}, switching to @browser session...")
+            try:
+                b_res = _botasaurus_district_session({"movie_url": movie_url, "device_id": device_id})
+                status = b_res.get("status", 0)
+                m_html = b_res.get("html", "")
+                browser_seat_maps = b_res.get("seat_maps") or {}
+            except Exception as e:
+                print(f"{log_prefix} @browser session error: {e}")
+                status, m_html = 0, ""
+
         if status != 200 or not m_html:
             print(f"{log_prefix} Could not fetch {movie_url} (HTTP {status}).")
             continue
@@ -622,13 +741,16 @@ def poll_district():
                     print(f"{log_prefix} {c_name} ({show_time_str}): 0 seats available. Skipping seat-map call.")
                     continue
 
-                if not guest_token:
-                    guest_token = _get_district_guest_token(device_id)
+                if browser_seat_maps is not None:
+                    open_seats_ag = browser_seat_maps.get(str(session.get("sid")), [])
+                else:
+                    if not guest_token:
+                        guest_token = _get_district_guest_token(device_id)
 
-                open_seats_ag = (
-                    _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id)
-                    if guest_token else []
-                )
+                    open_seats_ag = (
+                        _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id)
+                        if guest_token else []
+                    )
                 seat_preview = ", ".join(open_seats_ag) if open_seats_ag else "none"
                 print(f"{log_prefix} {c_name} ({show_time_str}): Total avail={total_avail} | Rows A–G open={len(open_seats_ag)} [{seat_preview}]")
 
