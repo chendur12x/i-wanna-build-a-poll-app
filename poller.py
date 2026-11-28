@@ -396,21 +396,25 @@ def poll_district():
         f"https://www.district.in/movies/{city}",
         "https://www.district.in/movies/"
     ]
+    district_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.google.com/"
+    }
     html = ""
     for u in explore_urls:
-        default_headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9"
-        }
-        req = urllib.request.Request(u, headers=default_headers)
         try:
-            with urllib.request.urlopen(req, timeout=CONFIG["TIMEOUT"]) as resp:
-                if resp.status == 200:
-                    content = resp.read().decode("utf-8", errors="ignore")
-                    if len(content) > 500:
-                        html = content
-                        break
+            status, content = _botasaurus_get({
+                "url": u,
+                "headers": district_headers,
+                "timeout": CONFIG["TIMEOUT"],
+                "proxy": CONFIG.get("PROXY_URL") or None,
+            })
+            if status == 200 and len(content) > 500:
+                html = content
+                break
+            print(f"{log_prefix} Warning fetching {u}: HTTP {status}")
         except Exception as e:
             print(f"{log_prefix} Warning fetching {u}: {e}")
             continue
@@ -427,17 +431,16 @@ def poll_district():
     discoveries = []
     for slug in matched:
         movie_url = f"https://www.district.in/movies/{slug}"
-        req_m = urllib.request.Request(movie_url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9"
-        })
         try:
-            with urllib.request.urlopen(req_m, timeout=CONFIG["TIMEOUT"]) as resp_m:
-                if resp_m.status != 200:
-                    continue
-                m_html = resp_m.read().decode("utf-8", errors="ignore")
+            status, m_html = _botasaurus_get({
+                "url": movie_url,
+                "headers": district_headers,
+                "timeout": CONFIG["TIMEOUT"],
+                "proxy": CONFIG.get("PROXY_URL") or None,
+            })
         except Exception:
+            continue
+        if status != 200:
             continue
 
         title = re.sub(r'-movie-tickets.*$', '', slug).replace("-", " ").upper()
