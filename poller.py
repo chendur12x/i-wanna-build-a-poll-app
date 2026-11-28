@@ -514,19 +514,23 @@ def _find_working_flashproxy(test_url):
         _CACHED_DISTRICT_PROXY = None
 
     proxies = []
-    for q in ("country=IN&limit=1000", "country=IN&speed=2000&limit=1000"):
-        try:
-            req = urllib.request.Request(
-                f"https://www.flashproxy.com/api/proxies/txt?{q}",
-                headers={"User-Agent": headers["User-Agent"]},
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                lines = resp.read().decode("utf-8", errors="ignore").splitlines()
-                proxies = [l.strip() for l in lines if l.strip().startswith(("http://", "socks5://"))]
-            if proxies:
-                break
-        except Exception:
-            continue
+    try:
+        req = urllib.request.Request(
+            "https://www.flashproxy.com/api/proxies/json?country=IN&limit=1000",
+            headers={"User-Agent": headers["User-Agent"]},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            raw_list = payload.get("proxies", []) if isinstance(payload, dict) else []
+            valid = [
+                p for p in raw_list
+                if str(p.get("protocol", "")).lower() in ("http", "https", "socks5")
+                and p.get("ip") and p.get("port")
+            ]
+            valid.sort(key=lambda p: (-int(p.get("uptime_percent") or 0), int(p.get("speed_ms") or 99999)))
+            proxies = [f"{p['protocol'].lower()}://{p['ip']}:{p['port']}" for p in valid]
+    except Exception as e:
+        print(f"[District/FlashProxy] JSON fetch error: {e}")
 
     if not proxies:
         print("[District/FlashProxy] No Indian proxies returned.")
