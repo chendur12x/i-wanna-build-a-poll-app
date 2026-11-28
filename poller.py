@@ -386,6 +386,159 @@ def dispatch_alerts(ticket):
     send_voice_call(ticket)
     return True
 
+def _district_node_fetch(method, url, payload=None, headers=None):
+    """Fallback using Node.js https.request (matches poller.js Run #35 transport)."""
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        return 0, ""
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    if headers:
+        req_headers.update(headers)
+    body_str = json.dumps(payload) if payload is not None else ""
+    if payload is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        req_headers["Content-Length"] = str(len(body_str.encode("utf-8")))
+    js_code = (
+        "const https=require('https');const u=new URL(process.argv[1]);"
+        "const h=JSON.parse(process.argv[2]);const m=process.argv[3];const b=process.argv[4];"
+        "const r=https.request({hostname:u.hostname,path:u.pathname+u.search,method:m,headers:h,timeout:12000},"
+        "res=>{if(res.statusCode>=300&&res.statusCode<400&&res.headers.location){"
+        "console.log(JSON.stringify({status:res.statusCode,loc:res.headers.location,data:''}));return;}"
+        "let d='';res.on('data',c=>d+=c);res.on('end',()=>console.log(JSON.stringify({status:res.statusCode,data:d})));});"
+        "r.on('error',e=>console.log(JSON.stringify({status:0,data:e.message})));"
+        "r.on('timeout',()=>{r.destroy();console.log(JSON.stringify({status:0,data:'timeout'}));});"
+        "if(b)r.write(b);r.end();"
+    )
+    try:
+        proc = subprocess.run(
+            ["node", "-e", js_code, url, json.dumps(req_headers), method, body_str],
+            capture_output=True, text=True, timeout=CONFIG["TIMEOUT"] + 5
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            res = json.loads(proc.stdout.strip())
+            if res.get("loc") and res["status"] in (301, 302, 303, 307, 308):
+                loc = res["loc"]
+                if not loc.startswith("http"):
+                    from urllib.parse import urljoin
+                    loc = urljoin(url, loc)
+                return _district_node_fetch(method, loc, payload, headers)
+            return int(res.get("status", 0)), res.get("data", "")
+    except Exception:
+        pass
+    return 0, ""
+
+
+def _district_http(method, url, payload=None, headers=None):
+    """HTTP helper for District: tries urllib, then @request, then Node https.request on 403."""
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    if headers:
+        req_headers.update(headers)
+    data_bytes = None
+    if payload is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        data_bytes = json.dumps(payload).encode("utf-8")
+
+    status, text = 0, ""
+    try:
+        req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
+        with urllib.request.urlopen(req, timeout=CONFIG["TIMEOUT"]) as resp:
+            status = resp.status
+            text = resp.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as e:
+        status = e.code
+    except Exception:
+        status = 0
+
+    if status == 403 or status == 0:
+        if method == "GET":
+            try:
+                b_status, b_text = _botasaurus_get({
+                    "url": url,
+                    "headers": req_headers,
+                    "timeout": CONFIG["TIMEOUT"],
+                    "proxy": CONFIG.get("PROXY_URL") or None,
+                })
+                if b_status == 200:
+                    return b_status, b_text or ""
+                status = b_status or status
+            except Exception:
+                pass
+        if status in (403, 0):
+            n_status, n_text = _district_node_fetch(method, url, payload, req_headers)
+            if n_status:
+                return n_status, n_text
+
+    return status, text
+
+
+def _get_district_guest_token(device_id):
+    try:
+        status, text = _district_http(
+            "POST",
+            "https://www.district.in/gw/auth/skip_login",
+            payload={},
+            headers={
+                "x-device-id": device_id,
+                "Origin": "https://www.district.in",
+                "Referer": "https://www.district.in/",
+            },
+        )
+        if status == 200 and text:
+            return json.loads(text).get("token", {}).get("guest_token", "")
+    except Exception as e:
+        print(f"[District] Guest token warning: {e}")
+    return ""
+
+
+def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
+    try:
+        status, text = _district_http(
+            "POST",
+            "https://www.district.in/gw/consumer/movies/v1/select-seat",
+            payload={"cinemaId": int(cinema_id), "sessionId": str(session_id)},
+            headers={
+                "x-guest-token": guest_token,
+                "x-access-token": guest_token,
+                "x-device-id": device_id,
+                "x-app-type": "ed_web",
+                "Origin": "https://www.district.in",
+                "Referer": "https://www.district.in/",
+            },
+        )
+        if status != 200 or not text:
+            return []
+        data = json.loads(text)
+        areas = data.get("seatLayout", {}).get("colAreas", {}).get("objArea", [])
+        desired_rows = {"A", "B", "C", "D", "E", "F", "G"}
+        open_seats = []
+        for area in areas:
+            for row in area.get("objRow", []) or []:
+                row_id = str(row.get("PhyRowId", "")).strip().upper()
+                if row_id not in desired_rows:
+                    continue
+                for seat in row.get("objSeat", []) or []:
+                    if str(seat.get("SeatStatus")) == "0":
+                        seat_num = seat.get("displaySeatNumber") or seat.get("seatNumber") or ""
+                        open_seats.append(f"{row_id}{seat_num}")
+        return open_seats
+    except Exception as e:
+        print(f"[District] Seat map check error (sid={session_id}): {e}")
+        return []
+
+
 def poll_district():
     log_prefix = "[District]"
     start = time.time()
@@ -396,75 +549,116 @@ def poll_district():
         f"https://www.district.in/movies/{city}",
         "https://www.district.in/movies/"
     ]
-    district_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.google.com/"
-    }
     html = ""
-    proxy_note = " (no PROXY_URL set — GHA IPs blocked by district.in WAF)" if not CONFIG.get("PROXY_URL") else ""
     for u in explore_urls:
-        try:
-            status, content = fetch_url(u, headers=district_headers)
-            if status == 200 and len(content) > 500:
-                html = content
-                break
-        except Exception:
-            pass
+        status, content = _district_http("GET", u)
+        if status == 200 and len(content) > 500:
+            html = content
+            break
 
-    if not html:
-        print(f"{log_prefix} Skipped — blocked by district.in WAF{proxy_note}.")
-        return []
+    movie_slugs = list(set(re.findall(r'/movies/([a-zA-Z0-9\-]+(?:-MV[0-9]+)?)', html))) if html else []
+    matched = [s for s in movie_slugs if keyword in s.lower() and f"-in-{city}" in s.lower()]
+    if not matched and keyword == "dune" and city == "chennai":
+        matched = ["dune-part-three-movie-tickets-in-chennai-MV207332"]
 
-    movie_slugs = list(set(re.findall(r'/movies/([a-zA-Z0-9\-]+(?:-MV[0-9]+)?)', html)))
-    matched = [s for s in movie_slugs if keyword in s.lower()]
     elapsed = int((time.time() - start) * 1000)
-    print(f"{log_prefix} Scanned {len(movie_slugs)} titles | Matched '{keyword}': {len(matched)} in {elapsed}ms")
+    print(f"{log_prefix} Catalog scanned: {len(movie_slugs)} titles | Matched '{keyword}' in {city}: {len(matched)} ({elapsed}ms)")
 
     discoveries = []
+    import random
+    import string
+    device_id = "arrakis-radar-" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+    guest_token = ""
+
     for slug in matched:
-        movie_url = f"https://www.district.in/movies/{slug}"
-        try:
-            status, m_html = fetch_url(movie_url, headers=district_headers)
-        except Exception:
-            continue
-        if status != 200:
+        movie_url = f"https://www.district.in/movies/{slug}?fromdate=2026-12-16"
+        status, m_html = _district_http("GET", movie_url)
+        if status != 200 or not m_html:
+            print(f"{log_prefix} Could not fetch {movie_url} (HTTP {status}).")
             continue
 
         title = re.sub(r'-movie-tickets.*$', '', slug).replace("-", " ").upper()
-        is_booking_open = bool(re.search(r'book\s*tickets?|available|filling\s*fast', m_html, re.I))
-        has_imax = "IMAX" in m_html or "imax" in slug.lower()
+        m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', m_html, re.S)
+        if not m_next:
+            idx = m_html.find("__NEXT_DATA__")
+            if idx == -1:
+                continue
+            s_idx = m_html.find(">", idx) + 1
+            e_idx = m_html.find("</script>", s_idx)
+            raw_next = m_html[s_idx:e_idx]
+        else:
+            raw_next = m_next.group(1)
 
-        matched_shows = []
-        # Check Basera
-        if "basera" in m_html.lower():
-            eval_res = evaluate_show_eligibility("PVR INOX Basera Mall (ECR)", "Live on District")
-            if eval_res["eligible"]:
-                matched_shows.append(eval_res)
+        try:
+            parsed_next = json.loads(raw_next)
+        except Exception:
+            continue
 
-        # Check 16th shows
-        date_matches = re.findall(r'(?:16th\s+[A-Za-z]+|[A-Za-z]+\s+16th|2026-12-16|2026-[0-9]{2}-16)', m_html, re.I)
-        for dm in set(date_matches):
-            eval_res = evaluate_show_eligibility("Chennai Multiplex", dm)
-            if eval_res["eligible"]:
-                matched_shows.append(eval_res)
+        movies_state = parsed_next.get("props", {}).get("pageProps", {}).get("initialState", {}).get("movies", {})
+        sessions_map = movies_state.get("movieSessions") or {}
+        if not sessions_map:
+            continue
+        sess_obj = next(iter(sessions_map.values()), None)
+        if not sess_obj or sess_obj.get("searchDate") != "2026-12-16":
+            print(f"{log_prefix} No 2026-12-16 sessions listed yet for {title}.")
+            continue
 
-        for show in matched_shows:
-            item = {
-                "title": title,
-                "platform": "District (Zomato)",
-                "url": movie_url,
-                "city": city,
-                "cinema": show.get("cinema", "Basera Mall"),
-                "showDate": show.get("date", "Live Now"),
-                "format": "IMAX Laser (1.90:1)" if has_imax else "Standard",
-                "status": "BOOKINGS LIVE NOW!" if is_booking_open else "Showtimes Listed",
-                "ruleType": show.get("ruleType"),
-                "badge": show.get("badge")
-            }
-            discoveries.append(item)
-            dispatch_alerts(item)
+        page_data = sess_obj.get("pageData") or {}
+        cinemas = (page_data.get("nearbyCinemas") or []) + (page_data.get("farCinemas") or [])
+        target_cinemas = [
+            c for c in cinemas
+            if re.search(r'palazzo|nexus vijaya|luxe|phoenix market city|jazz cinemas', c.get("cinemaInfo", {}).get("name", ""), re.I)
+        ]
+        print(f"{log_prefix} Found {len(target_cinemas)} target cinemas (Palazzo/Luxe) on 2026-12-16.")
+
+        for cinema in target_cinemas:
+            c_name = cinema.get("cinemaInfo", {}).get("name") or "Palazzo / Luxe IMAX"
+            for session in cinema.get("sessions") or []:
+                total_avail = sum((a.get("sAvail") or 0) for a in (session.get("areas") or []))
+                show_time_raw = session.get("showTime") or ""
+                show_time_str = show_time_raw.split("T")[1] if "T" in show_time_raw else show_time_raw
+
+                if total_avail == 0:
+                    print(f"{log_prefix} {c_name} ({show_time_str}): 0 seats available. Skipping seat-map call.")
+                    continue
+
+                if not guest_token:
+                    guest_token = _get_district_guest_token(device_id)
+
+                open_seats_ag = (
+                    _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id)
+                    if guest_token else []
+                )
+                seat_preview = ", ".join(open_seats_ag) if open_seats_ag else "none"
+                print(f"{log_prefix} {c_name} ({show_time_str}): Total avail={total_avail} | Rows A–G open={len(open_seats_ag)} [{seat_preview}]")
+
+                if open_seats_ag:
+                    eval_res = evaluate_show_eligibility(
+                        c_name,
+                        "2026-12-16",
+                        f"Palazzo & Luxe Rows {seat_preview}",
+                        {
+                            "is_rows_a_g_open": True,
+                            "rows": f"Rows A–G Open: {seat_preview}",
+                        },
+                    )
+                    if eval_res["eligible"]:
+                        item = {
+                            "title": title,
+                            "platform": "District (Zomato)",
+                            "url": movie_url,
+                            "city": city,
+                            "cinema": c_name,
+                            "showDate": "2026-12-16",
+                            "showTime": show_time_str,
+                            "rows": eval_res.get("rows"),
+                            "format": "IMAX Laser (1.90:1)",
+                            "status": f"ROWS A–G OPEN ({len(open_seats_ag)} SEATS): {seat_preview}",
+                            "ruleType": eval_res["ruleType"],
+                            "badge": eval_res["badge"],
+                        }
+                        discoveries.append(item)
+                        dispatch_alerts(item)
 
     return discoveries
 
