@@ -45,6 +45,7 @@ CONFIG = {
     "SEND_HEARTBEAT": os.getenv("SEND_HEARTBEAT", "true").lower() != "false",
     "BMS_COOKIE": os.getenv("BMS_COOKIE", "").strip(),
     "PROXY_URL": os.getenv("PROXY_URL", "").strip(),
+    "CLOAKBROWSER_LICENSE_KEY": os.getenv("CLOAKBROWSER_LICENSE_KEY", "").strip(),
     
     # Phone Call: Twilio Voice Call
     "TWILIO_ACCOUNT_SID": os.getenv("TWILIO_ACCOUNT_SID", "").strip(),
@@ -539,6 +540,125 @@ def _check_district_rows_ag(cinema_id, session_id, guest_token, device_id):
         return []
 
 
+def _cloakbrowser_district_session(movie_url, device_id):
+    """Fetch District movie page & seat maps using CloakBrowser (C++ patched stealth Chromium)."""
+    license_key = CONFIG.get("CLOAKBROWSER_LICENSE_KEY") or os.getenv("CLOAKBROWSER_LICENSE_KEY", "").strip()
+    key_file = os.path.expanduser("~/.cloakbrowser/license.key")
+    if not license_key and not os.path.exists(key_file):
+        print("[District/CloakBrowser] Skipping — CLOAKBROWSER_LICENSE_KEY not set (get free key at https://cloakbrowser.dev/free).")
+        return None
+
+    try:
+        from cloakbrowser import launch as cloak_launch
+    except ImportError:
+        print("[District/CloakBrowser] cloakbrowser package not installed.")
+        return None
+
+    proxy = CONFIG.get("PROXY_URL") or None
+    browser = None
+    try:
+        browser = cloak_launch(
+            headless=True if _IS_LINUX and not os.getenv("DISPLAY") else False,
+            proxy=proxy,
+            geoip=bool(proxy),
+            humanize=True,
+            license_key=license_key or None,
+        )
+        page = browser.new_page()
+        resp = page.goto(movie_url, wait_until="domcontentloaded", timeout=30000)
+        http_status = resp.status if resp else 0
+        page.wait_for_timeout(2000)
+        html = page.content() or ""
+        t_m = re.search(r'<title[^>]*>(.*?)</title>', html, re.S | re.I)
+        title = re.sub(r'\s+', ' ', t_m.group(1)).strip()[:60] if t_m else "none"
+        print(f"[District/CloakBrowser] goto -> status={http_status} len={len(html)} title='{title}'")
+
+        if http_status != 200 or "__NEXT_DATA__" not in html:
+            return {"status": http_status or 403, "html": "", "seat_maps": {}}
+
+        seat_maps = {}
+        m_next = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S)
+        if m_next:
+            parsed_next = json.loads(m_next.group(1))
+            movies_state = parsed_next.get("props", {}).get("pageProps", {}).get("initialState", {}).get("movies", {})
+            sess_obj = next(iter((movies_state.get("movieSessions") or {}).values()), None)
+            if sess_obj and sess_obj.get("searchDate") == "2026-12-16":
+                page_data = sess_obj.get("pageData") or {}
+                cinemas = (page_data.get("nearbyCinemas") or []) + (page_data.get("farCinemas") or [])
+                target_cinemas = [
+                    c for c in cinemas
+                    if re.search(r'palazzo|nexus vijaya|luxe|phoenix market city|jazz cinemas', c.get("cinemaInfo", {}).get("name", ""), re.I)
+                ]
+                sessions_to_check = []
+                for c in target_cinemas:
+                    for s in c.get("sessions") or []:
+                        total_avail = sum((a.get("sAvail") or 0) for a in (s.get("areas") or []))
+                        if total_avail > 0 and s.get("cid") and s.get("sid"):
+                            sessions_to_check.append({"cid": int(s["cid"]), "sid": str(s["sid"])})
+
+                if sessions_to_check:
+                    seat_maps = page.evaluate("""async ({ deviceId, sessions }) => {
+                        const out = {};
+                        let guestToken = '';
+                        try {
+                            const r1 = await fetch('/gw/auth/skip_login', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'x-device-id': deviceId },
+                                body: '{}'
+                            });
+                            if (r1.ok) {
+                                const d1 = await r1.json();
+                                guestToken = (d1.token && d1.token.guest_token) || '';
+                            }
+                        } catch (e) {}
+                        if (!guestToken) return out;
+                        const desired = new Set(['A','B','C','D','E','F','G']);
+                        for (const s of sessions) {
+                            try {
+                                const r2 = await fetch('/gw/consumer/movies/v1/select-seat', {
+                                    method: 'POST',
+                                    headers: {
+                                        'Content-Type': 'application/json',
+                                        'x-guest-token': guestToken,
+                                        'x-access-token': guestToken,
+                                        'x-device-id': deviceId,
+                                        'x-app-type': 'ed_web'
+                                    },
+                                    body: JSON.stringify({ cinemaId: s.cid, sessionId: s.sid })
+                                });
+                                if (!r2.ok) continue;
+                                const d2 = await r2.json();
+                                const areas = (d2.seatLayout && d2.seatLayout.colAreas && d2.seatLayout.colAreas.objArea) || [];
+                                const openSeats = [];
+                                for (const area of areas) {
+                                    for (const row of (area.objRow || [])) {
+                                        const rowId = String(row.PhyRowId || '').trim().toUpperCase();
+                                        if (!desired.has(rowId)) continue;
+                                        for (const seat of (row.objSeat || [])) {
+                                            if (String(seat.SeatStatus) === '0') {
+                                                openSeats.push(rowId + (seat.displaySeatNumber || seat.seatNumber || ''));
+                                            }
+                                        }
+                                    }
+                                }
+                                out[s.sid] = openSeats;
+                            } catch (e) {}
+                        }
+                        return out;
+                    }""", {"deviceId": device_id, "sessions": sessions_to_check}) or {}
+
+        return {"status": 200, "html": html, "seat_maps": seat_maps}
+    except Exception as e:
+        print(f"[District/CloakBrowser] Error: {e}")
+        return {"status": 0, "html": "", "seat_maps": {}}
+    finally:
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
 @browser(
     enable_xvfb_virtual_display=_IS_LINUX,
     block_images=False,
@@ -753,15 +873,22 @@ def poll_district():
         browser_seat_maps = None
         status, m_html = _district_http("GET", movie_url)
         if status != 200 or not m_html:
-            print(f"{log_prefix} HTTP {status} on @request for {movie_url}, switching to @browser session...")
-            try:
-                b_res = _botasaurus_district_session({"movie_url": movie_url, "device_id": device_id})
-                status = b_res.get("status", 0)
-                m_html = b_res.get("html", "")
-                browser_seat_maps = b_res.get("seat_maps") or {}
-            except Exception as e:
-                print(f"{log_prefix} @browser session error: {e}")
-                status, m_html = 0, ""
+            print(f"{log_prefix} HTTP {status} on @request for {movie_url}, trying CloakBrowser...")
+            c_res = _cloakbrowser_district_session(movie_url, device_id)
+            if c_res and c_res.get("status") == 200 and c_res.get("html"):
+                status = 200
+                m_html = c_res["html"]
+                browser_seat_maps = c_res.get("seat_maps") or {}
+            else:
+                print(f"{log_prefix} Switching to @browser session...")
+                try:
+                    b_res = _botasaurus_district_session({"movie_url": movie_url, "device_id": device_id})
+                    status = b_res.get("status", 0)
+                    m_html = b_res.get("html", "")
+                    browser_seat_maps = b_res.get("seat_maps") or {}
+                except Exception as e:
+                    print(f"{log_prefix} @browser session error: {e}")
+                    status, m_html = 0, ""
 
         if status != 200 or not m_html:
             print(f"{log_prefix} Could not fetch {movie_url} (HTTP {status}).")

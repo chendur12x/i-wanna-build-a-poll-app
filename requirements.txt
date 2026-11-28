@@ -1,1 +1,2 @@
 botasaurus>=4.0.97
+cloakbrowser
