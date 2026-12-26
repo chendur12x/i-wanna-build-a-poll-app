@@ -98,23 +98,19 @@ def evaluate_show_eligibility(cinema_name, show_date, venue_details="", extra_co
     cinema_text = f"{cinema_name} {venue_details}".lower()
     date_str = str(show_date or "").strip().lower()
 
-    # ONLY Rule: Desired Rows A-G (Elite Tier ₹508.34) at Palazzo or Luxe on the 16th (Checked every sweep)
-    is_palazzo_or_luxe = any(k in cinema_text for k in ["palazzo", "luxe", "palz", "inlu"])
-    is_16th = bool(re.search(r'(?:^|\D)16(?:th)?(?:\D|$)|-16\b|16-|\b16\b', date_str, re.I))
-    is_rows_ag_open = bool(
-        extra_context.get("is_rows_a_g_open") or
-        re.search(r'(?:rows?[-_\s]*[a-g]\b|elite|₹?508(?:\.34)?)', f"{venue_details} {extra_context.get('raw_seats', '')}", re.I)
-    )
+    # ONLY Rule: Palazzo IMAX alone on the 28th (Dune 3 ticket opening)
+    is_palazzo = any(k in cinema_text for k in ["palazzo", "nexus vijaya", "pvpz", "palz"])
+    is_28th = bool(re.search(r'(?:^|\D)28(?:th)?(?:\D|$)|-28\b|28-|\b28\b', date_str, re.I))
 
-    if is_palazzo_or_luxe and is_16th and is_rows_ag_open:
+    if is_palazzo and is_28th:
         return {
             "eligible": True,
-            "ruleType": "ROWS_A_TO_G_RELEASE",
+            "ruleType": "PALAZZO_28TH_OPENING",
             "priority": "ULTRA_CRITICAL",
-            "badge": f"💺 ROWS A–G RELEASED ({cinema_name})",
+            "badge": f"🎟️ 28TH TICKETS OPENED ({cinema_name})",
             "cinema": cinema_name,
-            "date": show_date or "16th",
-            "rows": extra_context.get("rows", "Desired Rows A–G (Elite Tier ₹508.34)")
+            "date": show_date or "28th",
+            "rows": extra_context.get("rows", "All IMAX Shows Open (28th)")
         }
 
     return {
@@ -140,6 +136,47 @@ def _botasaurus_get(req: Request, data):
 
 _IS_LINUX = sys.platform.startswith("linux")
 
+
+@browser(
+    enable_xvfb_virtual_display=_IS_LINUX,
+    block_images=True,
+    tiny_profile=True,
+    profile="arrakis_radar",
+    create_error_logs=False,
+    output=None,
+)
+def _botasaurus_browser_get(driver: Driver, data):
+    driver.google_get(data["url"], bypass_cloudflare=True)
+    html = driver.page_html or ""
+    status = 200 if len(html) > 10000 else 403
+    return status, html
+
+
+def fetch_url(url, headers=None, retries=0):
+    default_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9"
+    }
+    if headers:
+        default_headers.update(headers)
+    try:
+        status, text = _botasaurus_get({
+            "url": url,
+            "headers": default_headers,
+            "timeout": CONFIG["TIMEOUT"],
+            "proxy": CONFIG.get("PROXY_URL") or None,
+        })
+        if status == 403:
+            print(f"[Botasaurus] HTTP 403 on @request for {url}, falling back to headless @browser...")
+            status, text = _botasaurus_browser_get({"url": url})
+        return status, text or ""
+    except Exception as e:
+        if retries < CONFIG["MAX_RETRIES"]:
+            time.sleep((retries + 1) * 1.0)
+            return fetch_url(url, headers=headers, retries=retries + 1)
+        return 0, str(e)
+
 def post_json(url, json_data, headers=None):
     req_headers = {"Content-Type": "application/json"}
     if headers:
@@ -158,15 +195,7 @@ def send_telegram(ticket):
     chat_id = CONFIG["TELEGRAM_CHAT_ID"]
     if not token or not chat_id:
         return
-    is_last_rows = ticket.get("ruleType") == "LAST_5_ROWS_LATE_RELEASE"
-    is_basera = ticket.get("ruleType") == "BASERA_MALL_EXCLUSIVE"
-    
-    if is_last_rows:
-        header = f"🚨💺 *LAST 5 ROWS TICKETS OPENED: {ticket.get('cinema', '').upper()} (16TH SHOW)!* 🚨"
-    elif is_basera:
-        header = "🚨 *BASERA MALL EXCLUSIVE: DUNE 3 TICKETS!* 🚨"
-    else:
-        header = "🚨 *16TH SHOW ADDED: OTHER THEATRE TICKETS!* 🚨"
+    header = f"🚨🎟️ *28TH TICKETS OPENED: {ticket.get('cinema', 'PALAZZO IMAX').upper()}!* 🚨"
 
     text = (
         f"{header}\n"
@@ -175,7 +204,6 @@ def send_telegram(ticket):
         f"🎯 *Filter Match:* {ticket.get('badge')}\n"
         f"🏛️ *Cinema:* {ticket.get('cinema')}\n"
         f"📅 *Show Date:* {ticket.get('showDate')}\n"
-        + (f"💺 *Monitored Rows:* {ticket['rows']}\n" if ticket.get('rows') else "") +
         f"🎞️ *Format:* {ticket.get('format', 'IMAX Laser')}\n"
         f"📍 *Platform:* {ticket.get('platform')}\n"
         f"🎟️ *Status:* *{ticket.get('status')}*\n"
@@ -195,18 +223,8 @@ def send_discord(ticket):
     webhook = CONFIG["DISCORD_WEBHOOK_URL"]
     if not webhook:
         return
-    is_last_rows = ticket.get("ruleType") == "LAST_5_ROWS_LATE_RELEASE"
-    is_basera = ticket.get("ruleType") == "BASERA_MALL_EXCLUSIVE"
-
-    if is_last_rows:
-        headline = f"🚨💺 @everyone **LAST 5 ROWS TICKETS JUST OPENED AT {ticket.get('cinema', '').upper()} (16TH SHOW)!** 🎟️"
-        color = 0xff0055
-    elif is_basera:
-        headline = "🚨 @everyone **BASERA MALL TICKETS LIVE! BOOK NOW!** 🏛️"
-        color = 0xe5a93c
-    else:
-        headline = "🚨 @everyone **NEW 16TH SHOW DETECTED AT OTHER THEATRE!** 📅"
-        color = 0x06b6d4
+    headline = f"🚨🎟️ @everyone **28TH DUNE 3 TICKETS JUST OPENED AT {ticket.get('cinema', 'PALAZZO IMAX').upper()}!**"
+    color = 0xff0055
 
     payload = {
         "content": headline,
@@ -216,8 +234,8 @@ def send_discord(ticket):
             "description": f"⚡ **Filter Match:** `{ticket.get('badge')}`\nBooking live now on **{ticket['platform']}**!",
             "color": color,
             "fields": [
-                {"name": "🏛️ Cinema", "value": ticket.get("cinema", "Basera Mall"), "inline": True},
-                {"name": "📅 Show Date", "value": ticket.get("showDate", "Open"), "inline": True},
+                {"name": "🏛️ Cinema", "value": ticket.get("cinema", "PVR INOX Palazzo IMAX"), "inline": True},
+                {"name": "📅 Show Date", "value": ticket.get("showDate", "28th"), "inline": True},
                 {"name": "🎞️ Format", "value": ticket.get("format", "IMAX Laser"), "inline": True},
                 {"name": "🎟️ Status", "value": f"🟢 **{ticket['status']}**", "inline": True}
             ],
@@ -231,18 +249,8 @@ def send_ntfy(ticket):
     topic = CONFIG["NTFY_TOPIC"].replace("https://ntfy.sh/", "").strip()
     if not topic:
         return
-    is_rows_ag = ticket.get("ruleType") in ["ROWS_A_TO_G_RELEASE", "LAST_5_ROWS_LATE_RELEASE"]
-    is_basera = ticket.get("ruleType") == "BASERA_MALL_EXCLUSIVE"
-
-    if is_rows_ag:
-        raw_title = f"ROWS A-G OPENED: {ticket.get('cinema', 'PALAZZO/LUXE')} (16TH)!"
-        tags = "seat,rotating_light,fire,star"
-    elif is_basera:
-        raw_title = "BASERA MALL DUNE 3 TICKETS LIVE!"
-        tags = "rotating_light,star,ticket,fire"
-    else:
-        raw_title = f"16TH SHOW ADDED: {ticket.get('cinema', 'CHENNAI')}!"
-        tags = "calendar,ticket,movie_camera"
+    raw_title = f"28TH OPENED: {ticket.get('cinema', 'PALAZZO IMAX')}!"
+    tags = "rotating_light,ticket,fire,star"
 
     clean_title = re.sub(r'[^\x00-\x7F]', '', raw_title).strip()
     headers = {
@@ -251,7 +259,7 @@ def send_ntfy(ticket):
         "Tags": tags,
         "Click": ticket["url"]
     }
-    body = f"{ticket.get('badge')}: {ticket['title']} ({ticket.get('format', 'IMAX')}). Tap to book!"
+    body = f"{ticket.get('badge')}: {ticket['title']} ({ticket.get('showDate', '28th')}). Tap to book!"
     post_json(f"https://ntfy.sh/{topic}", body, headers=headers)
     print(f"[Alert/Ntfy] Push sent to topic '{topic}'!")
 
@@ -266,9 +274,9 @@ def send_ntfy_heartbeat(matches_count=0):
     title = f"Arrakis Radar: Heartbeat OK ({now_str} IST)"
     clean_title = re.sub(r'[^\x00-\x7F]', '', title).strip()
     body = (
-        f"[{runner}] Active sweep at {now_str} IST. Matches detected: {matches_count}. Radar operational."
+        f"[{runner}] Active sweep at {now_str} IST. 28th Palazzo Dune 3 matches detected: {matches_count}."
         if matches_count > 0
-        else f"[{runner}] 5-min sweep at {now_str} IST. Standing by. Monitored: Basera Mall (all dates), 16th shows, Rows A-G (Palazzo & Luxe)."
+        else f"[{runner}] 5-min sweep at {now_str} IST. Standing by. Monitored: Palazzo IMAX alone on 28th (Dune 3)."
     )
     headers = {
         "Title": clean_title,
@@ -283,15 +291,7 @@ def send_ntfy_heartbeat(matches_count=0):
         print(f"[Heartbeat/Ntfy] Failed to dispatch heartbeat: {e}")
 
 def send_voice_call(ticket):
-    is_rows_ag = ticket.get("ruleType") in ["ROWS_A_TO_G_RELEASE", "LAST_5_ROWS_LATE_RELEASE"]
-    is_basera = ticket.get("ruleType") == "BASERA_MALL_EXCLUSIVE"
-
-    if is_rows_ag:
-        msg = f"Urgent seat alert! Desired rows A to G tickets have just opened up at {ticket.get('cinema', 'cinema')} for the 16th show! Open app and book immediately!"
-    elif is_basera:
-        msg = "Urgent ticket alert! Dune 3 tickets are now live at Basera Mall Chennai. Check notifications and book immediately!"
-    else:
-        msg = f"Urgent ticket alert! A new 16th show has just been added at {ticket.get('cinema', 'Chennai multiplex')}. Check notifications to book now!"
+    msg = f"Urgent ticket alert! Dune 3 tickets for the 28th show have just opened at {ticket.get('cinema', 'Palazzo IMAX')}! Open your app and book immediately!"
 
     # 1. Twilio Voice Call
     sid = CONFIG["TWILIO_ACCOUNT_SID"]
@@ -319,12 +319,7 @@ def send_voice_call(ticket):
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=12) as resp:
-                resp_body = resp.read().decode("utf-8", errors="ignore")
-                try:
-                    call_info = json.loads(resp_body)
-                    print(f"[Call/Twilio] Phone call placed! Status: {resp.status} | SID: {call_info.get('sid')} | State: {call_info.get('status')}")
-                except Exception:
-                    print(f"[Call/Twilio] Phone call placed! Status: {resp.status}")
+                print(f"[Call/Twilio] Phone call placed! Status: {resp.status}")
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="ignore")
             print(f"[Call/Twilio] Phone call failed: HTTP {e.code} {e.reason} - {err_body}")
@@ -345,18 +340,66 @@ def dispatch_alerts(ticket):
 
     print(f"\n🚨🚨🚨 [TICKETS DETECTED: {ticket.get('badge')}] 🚨🚨🚨")
     print(json.dumps(ticket, indent=2))
-    for fn in (send_telegram, send_discord, send_ntfy, send_voice_call):
-        try:
-            fn(ticket)
-        except Exception as e:
-            print(f"[Alert] {fn.__name__} unexpected error: {e}")
+    send_telegram(ticket)
+    send_discord(ticket)
+    send_ntfy(ticket)
+    send_voice_call(ticket)
     return True
+
+def _district_node_fetch(method, url, payload=None, headers=None):
+    """Fallback using Node.js https.request (matches poller.js Run #35 transport)."""
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        return 0, ""
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    if headers:
+        req_headers.update(headers)
+    body_str = json.dumps(payload) if payload is not None else ""
+    if payload is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        req_headers["Content-Length"] = str(len(body_str.encode("utf-8")))
+    js_code = (
+        "const https=require('https');const u=new URL(process.argv[1]);"
+        "const h=JSON.parse(process.argv[2]);const m=process.argv[3];const b=process.argv[4];"
+        "const r=https.request({hostname:u.hostname,path:u.pathname+u.search,method:m,headers:h,timeout:12000},"
+        "res=>{if(res.statusCode>=300&&res.statusCode<400&&res.headers.location){"
+        "console.log(JSON.stringify({status:res.statusCode,loc:res.headers.location,data:''}));return;}"
+        "let d='';res.on('data',c=>d+=c);res.on('end',()=>console.log(JSON.stringify({status:res.statusCode,data:d})));});"
+        "r.on('error',e=>console.log(JSON.stringify({status:0,data:e.message})));"
+        "r.on('timeout',()=>{r.destroy();console.log(JSON.stringify({status:0,data:'timeout'}));});"
+        "if(b)r.write(b);r.end();"
+    )
+    try:
+        proc = subprocess.run(
+            ["node", "-e", js_code, url, json.dumps(req_headers), method, body_str],
+            capture_output=True, text=True, timeout=CONFIG["TIMEOUT"] + 5
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            res = json.loads(proc.stdout.strip())
+            if res.get("loc") and res["status"] in (301, 302, 303, 307, 308):
+                loc = res["loc"]
+                if not loc.startswith("http"):
+                    from urllib.parse import urljoin
+                    loc = urljoin(url, loc)
+                return _district_node_fetch(method, loc, payload, headers)
+            return int(res.get("status", 0)), res.get("data", "")
+    except Exception:
+        pass
+    return 0, ""
+
 
 _CACHED_DISTRICT_PROXY = None
 
 
 def _district_http(method, url, payload=None, headers=None, proxy=None):
-    """HTTP helper for District: uses httpx (with proxy if given) or urllib."""
+    """HTTP helper for District: uses httpx (with proxy if given), urllib, then Node https.request on 403."""
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
@@ -385,18 +428,27 @@ def _district_http(method, url, payload=None, headers=None, proxy=None):
         req_headers.setdefault("Content-Type", "application/json")
         data_bytes = json.dumps(payload).encode("utf-8")
 
+    status, text = 0, ""
     try:
         req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
         with urllib.request.urlopen(req, timeout=CONFIG["TIMEOUT"]) as resp:
-            return resp.status, resp.read().decode("utf-8", errors="ignore")
+            status = resp.status
+            text = resp.read().decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as e:
-        return e.code, ""
+        status = e.code
     except Exception:
-        return 0, ""
+        status = 0
+
+    if status == 403 or status == 0:
+        n_status, n_text = _district_node_fetch(method, url, payload, req_headers)
+        if n_status:
+            return n_status, n_text
+
+    return status, text
 
 
-def _find_working_flashproxy(test_url, marker="__NEXT_DATA__", extra_headers=None):
-    """Fetch Indian proxies from FlashProxy JSON API and return (proxy_url, html) for the first working one."""
+def _find_working_flashproxy(test_url):
+    """Fetch Indian proxies from FlashProxy API and return (proxy_url, html) for the first working one."""
     global _CACHED_DISTRICT_PROXY
     import concurrent.futures
     try:
@@ -409,14 +461,12 @@ def _find_working_flashproxy(test_url, marker="__NEXT_DATA__", extra_headers=Non
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
-    if extra_headers:
-        headers.update(extra_headers)
 
     if _CACHED_DISTRICT_PROXY:
         try:
             with httpx.Client(proxy=_CACHED_DISTRICT_PROXY, timeout=6.0, follow_redirects=True) as c:
                 r = c.get(test_url, headers=headers)
-                if r.status_code == 200 and marker in (r.text or ""):
+                if r.status_code == 200 and "__NEXT_DATA__" in (r.text or ""):
                     return _CACHED_DISTRICT_PROXY, r.text
         except Exception:
             pass
@@ -439,19 +489,19 @@ def _find_working_flashproxy(test_url, marker="__NEXT_DATA__", extra_headers=Non
             valid.sort(key=lambda p: (-int(p.get("uptime_percent") or 0), int(p.get("speed_ms") or 99999)))
             proxies = [f"{p['protocol'].lower()}://{p['ip']}:{p['port']}" for p in valid]
     except Exception as e:
-        print(f"[FlashProxy] JSON fetch error: {e}")
+        print(f"[District/FlashProxy] JSON fetch error: {e}")
 
     if not proxies:
-        print("[FlashProxy] No Indian proxies returned.")
+        print("[District/FlashProxy] No Indian proxies returned.")
         return None, ""
 
-    print(f"[FlashProxy] Testing {min(len(proxies), 40)}/{len(proxies)} IN proxies...")
+    print(f"[District/FlashProxy] Testing {min(len(proxies), 40)}/{len(proxies)} IN proxies...")
 
     def _probe(p):
         try:
             with httpx.Client(proxy=p, timeout=6.0, follow_redirects=True) as c:
                 r = c.get(test_url, headers=headers)
-                if r.status_code == 200 and marker in (r.text or ""):
+                if r.status_code == 200 and "__NEXT_DATA__" in (r.text or ""):
                     return p, r.text
         except Exception:
             pass
@@ -461,10 +511,10 @@ def _find_working_flashproxy(test_url, marker="__NEXT_DATA__", extra_headers=Non
         for res in ex.map(_probe, proxies[:40]):
             if res:
                 _CACHED_DISTRICT_PROXY = res[0]
-                print(f"[FlashProxy] Connected via {res[0]} (HTTP 200, {len(res[1])} bytes)")
+                print(f"[District/FlashProxy] Connected via {res[0]} (HTTP 200, {len(res[1])} bytes)")
                 return res[0], res[1]
 
-    print("[FlashProxy] No working IN proxy found in batch.")
+    print("[District/FlashProxy] No working IN proxy found in batch.")
     return None, ""
 
 
@@ -759,7 +809,7 @@ def poll_district():
     guest_token = ""
 
     for slug in matched:
-        movie_url = f"https://www.district.in/movies/{slug}?fromdate=2026-12-16"
+        movie_url = f"https://www.district.in/movies/{slug}?fromdate=2026-12-28"
         browser_seat_maps = None
         active_proxy = CONFIG.get("PROXY_URL") or None
         status, m_html = _district_http("GET", movie_url, proxy=active_proxy)
@@ -806,51 +856,31 @@ def poll_district():
         if not sessions_map:
             continue
         sess_obj = next(iter(sessions_map.values()), None)
-        if not sess_obj or sess_obj.get("searchDate") != "2026-12-16":
-            print(f"{log_prefix} No 2026-12-16 sessions listed yet for {title}.")
+        if not sess_obj or sess_obj.get("searchDate") != "2026-12-28":
+            print(f"{log_prefix} No 2026-12-28 sessions listed yet for {title}.")
             continue
 
         page_data = sess_obj.get("pageData") or {}
         cinemas = (page_data.get("nearbyCinemas") or []) + (page_data.get("farCinemas") or [])
         target_cinemas = [
             c for c in cinemas
-            if re.search(r'palazzo|nexus vijaya|luxe|phoenix market city|jazz cinemas', c.get("cinemaInfo", {}).get("name", ""), re.I)
+            if re.search(r'palazzo|nexus vijaya', c.get("cinemaInfo", {}).get("name", ""), re.I)
         ]
-        print(f"{log_prefix} Found {len(target_cinemas)} target cinemas (Palazzo/Luxe) on 2026-12-16.")
+        print(f"{log_prefix} Found {len(target_cinemas)} Palazzo cinema(s) on 2026-12-28.")
 
         for cinema in target_cinemas:
-            c_name = cinema.get("cinemaInfo", {}).get("name") or "Palazzo / Luxe IMAX"
+            c_name = cinema.get("cinemaInfo", {}).get("name") or "PVR Palazzo, The Nexus Vijaya Mall"
             for session in cinema.get("sessions") or []:
                 total_avail = sum((a.get("sAvail") or 0) for a in (session.get("areas") or []))
                 show_time_raw = session.get("showTime") or ""
                 show_time_str = show_time_raw.split("T")[1] if "T" in show_time_raw else show_time_raw
+                print(f"{log_prefix} {c_name} ({show_time_str}): Total avail={total_avail}")
 
-                if total_avail == 0:
-                    print(f"{log_prefix} {c_name} ({show_time_str}): 0 seats available. Skipping seat-map call.")
-                    continue
-
-                if browser_seat_maps is not None:
-                    open_seats_ag = browser_seat_maps.get(str(session.get("sid")), [])
-                else:
-                    if not guest_token:
-                        guest_token = _get_district_guest_token(device_id, proxy=active_proxy)
-
-                    open_seats_ag = (
-                        _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id, proxy=active_proxy)
-                        if guest_token else []
-                    )
-                seat_preview = ", ".join(open_seats_ag) if open_seats_ag else "none"
-                print(f"{log_prefix} {c_name} ({show_time_str}): Total avail={total_avail} | Rows A–G open={len(open_seats_ag)} [{seat_preview}]")
-
-                if open_seats_ag:
+                if total_avail > 0:
                     eval_res = evaluate_show_eligibility(
                         c_name,
-                        "2026-12-16",
-                        f"Palazzo & Luxe Rows {seat_preview}",
-                        {
-                            "is_rows_a_g_open": True,
-                            "rows": f"Rows A–G Open: {seat_preview}",
-                        },
+                        "2026-12-28",
+                        f"Palazzo 28th Open ({total_avail} seats)",
                     )
                     if eval_res["eligible"]:
                         item = {
@@ -859,11 +889,10 @@ def poll_district():
                             "url": movie_url,
                             "city": city,
                             "cinema": c_name,
-                            "showDate": "2026-12-16",
+                            "showDate": f"2026-12-28 ({show_time_str})",
                             "showTime": show_time_str,
-                            "rows": eval_res.get("rows"),
                             "format": "IMAX Laser (1.90:1)",
-                            "status": f"ROWS A–G OPEN ({len(open_seats_ag)} SEATS): {seat_preview}",
+                            "status": f"28TH TICKETS OPENED ({total_avail} SEATS AVAILABLE)!",
                             "ruleType": eval_res["ruleType"],
                             "badge": eval_res["badge"],
                         }
@@ -935,11 +964,11 @@ def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
                 available_seats += show_seats
 
                 date_code = str(st.get("ShowDateCode", ""))
-                is_16th = date_code.endswith("16")
+                is_28th = date_code.endswith("28")
                 attrs = str(st.get("Attributes", ""))
                 is_desired_format = is_format_match or (format_req.lower() in attrs.lower())
 
-                if is_movie_match and is_desired_format and is_16th and show_has_avail and has_elite_avail:
+                if is_movie_match and is_desired_format and is_28th and show_has_avail:
                     desired_shows += 1
                     desired_seats += show_seats
                     matched_items.append({
@@ -1068,36 +1097,12 @@ def _botasaurus_bms_session(driver: Driver, data):
         if stats:
             for d in stats["show_dates"]:
                 dc = str(d.get("DateCode", ""))
-                if dc.endswith("16") and not d.get("isDisabled"):
+                if dc.endswith("28") and not d.get("isDisabled"):
                     driver.short_random_sleep()
                     d_resp = driver.requests.get(f"{tgt['url']}/{dc}")
                     d_status = d_resp.status_code
                     d_html = d_resp.text or ""
                     d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
-                    if d_stats and d_stats["matched_items"]:
-                        venue_code = tgt["url"].rstrip("/").split("/")[-1]
-                        verified_items = []
-                        for item in d_stats["matched_items"]:
-                            sm = _check_rows_ag_on_seatmap(
-                                driver,
-                                item.get("eventCode"),
-                                venue_code,
-                                item.get("sessionId"),
-                                item.get("dateCode"),
-                            )
-                            if sm:
-                                print(
-                                    f"[BookMyShow/SeatMap] {venue_code} {item['showTime']} -> "
-                                    f"Rows A-G available: {sm['agCount']} {sm['agRows']} | "
-                                    f"Total available on map: {sm['totalAvailCount']}"
-                                )
-                                if sm["agCount"] > 0:
-                                    item["seats"] = sm["agCount"]
-                                    item["agRows"] = sm["agRows"]
-                                    verified_items.append(item)
-                        d_stats["matched_items"] = verified_items
-                        d_stats["desired_shows"] = len(verified_items)
-                        d_stats["desired_seats"] = sum(i["seats"] for i in verified_items)
                     date_results.append({
                         "date_code": dc,
                         "status": d_status,
@@ -1125,13 +1130,10 @@ def _process_bms_stats(tgt, status, html_len, stats, keyword, city, discoveries,
             f"Events: {stats['total_events']} | "
             f"Tickets/Shows Available: {stats['available_shows']}/{stats['total_shows']} "
             f"(Seats: {stats['available_seats']}) | "
-            f"Desired ({keyword}/16th/Elite): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
+            f"Desired ({keyword}/28th): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
         )
         for match in stats["matched_items"]:
-            eval_res = evaluate_show_eligibility(tgt["cinema"], "16th Show", "Palazzo & Luxe 16th Rows A-G Radar", {
-                "is_rows_a_g_open": True,
-                "rows": "Desired Rows A–G (Elite Tier ₹508.34)"
-            })
+            eval_res = evaluate_show_eligibility(tgt["cinema"], "28th Show", "Palazzo 28th Opening")
             if eval_res["eligible"]:
                 item = {
                     "title": match["event"].upper(),
@@ -1139,10 +1141,9 @@ def _process_bms_stats(tgt, status, html_len, stats, keyword, city, discoveries,
                     "url": tgt["url"],
                     "city": city,
                     "cinema": tgt["cinema"],
-                    "showDate": f"16th Show ({match['showTime']})",
-                    "rows": eval_res.get("rows"),
+                    "showDate": f"28th Show ({match['showTime']})",
                     "format": "IMAX Laser (1.90:1)",
-                    "status": "DESIRED ROWS A–G TICKETS OPENED!",
+                    "status": "28TH DUNE 3 TICKETS OPENED!",
                     "ruleType": eval_res["ruleType"],
                     "badge": eval_res["badge"]
                 }
@@ -1163,7 +1164,6 @@ def poll_bms():
 
     targets = [
         {"name": "PVR INOX Palazzo IMAX (PVPZ)", "url": "https://in.bookmyshow.com/cinemas/chen/pvr-palazzo-the-nexus-vijaya-mall/buytickets/PVPZ", "cinema": "PVR INOX Palazzo IMAX (Nexus Vijaya)"},
-        {"name": "INOX LUXE Phoenix Market City (INPR)", "url": "https://in.bookmyshow.com/cinemas/chen/inox-luxe-phoenix-market-city-velachery/buytickets/INPR", "cinema": "PVR INOX Luxe IMAX (Phoenix Marketcity)"}
     ]
 
     discoveries = []
@@ -1187,52 +1187,10 @@ def poll_bms():
             "keyword": keyword,
             "format_req": format_req,
         })
-        any_ok = any(r["status"] == 200 for r in session_results)
-        if any_ok:
-            for res in session_results:
-                _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
-                for dr in res["date_results"]:
-                    _process_bms_stats(res["target"], dr["status"], dr["len"], dr["stats"], keyword, city, discoveries, label=dr["date_code"])
-            return discoveries
-
-        # All BMS @browser checks failed — fall back to FlashProxy IN proxy
-        print(f"{log_prefix} All @browser checks failed, trying FlashProxy IN proxy...")
-        fp_proxy, fp_html = _find_working_flashproxy(targets[0]["url"], marker="__INITIAL_STATE__", extra_headers=headers)
-        if not fp_proxy:
-            for res in session_results:
-                _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
-            return discoveries
-
-        import httpx
-        req_hdrs = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            **headers,
-        }
-        with httpx.Client(proxy=fp_proxy, timeout=float(CONFIG["TIMEOUT"]), follow_redirects=True) as client:
-            for idx, tgt in enumerate(targets):
-                if idx == 0:
-                    status, html = 200, fp_html
-                else:
-                    try:
-                        r = client.get(tgt["url"], headers=req_hdrs)
-                        status, html = r.status_code, r.text or ""
-                    except Exception:
-                        status, html = 0, ""
-                stats = _extract_bms_show_stats(html, keyword, format_req) if status == 200 else None
-                _process_bms_stats(tgt, status, len(html), stats, keyword, city, discoveries)
-                if stats:
-                    for d in stats["show_dates"]:
-                        dc = str(d.get("DateCode", ""))
-                        if dc.endswith("16") and not d.get("isDisabled"):
-                            try:
-                                dr = client.get(f"{tgt['url']}/{dc}", headers=req_hdrs)
-                                d_status, d_html = dr.status_code, dr.text or ""
-                            except Exception:
-                                d_status, d_html = 0, ""
-                            d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
-                            _process_bms_stats(tgt, d_status, len(d_html), d_stats, keyword, city, discoveries, label=dc)
+        for res in session_results:
+            _process_bms_stats(res["target"], res["status"], res["len"], res["stats"], keyword, city, discoveries)
+            for dr in res["date_results"]:
+                _process_bms_stats(res["target"], dr["status"], dr["len"], dr["stats"], keyword, city, discoveries, label=dr["date_code"])
         return discoveries
 
     # Fast @request path (when not blocked)
@@ -1255,7 +1213,7 @@ def poll_bms():
         if stats:
             for d in stats["show_dates"]:
                 dc = str(d.get("DateCode", ""))
-                if dc.endswith("16") and not d.get("isDisabled"):
+                if dc.endswith("28") and not d.get("isDisabled"):
                     d_status, d_html = _botasaurus_get({"url": f"{tgt['url']}/{dc}", "headers": req_hdrs, "timeout": CONFIG["TIMEOUT"], "proxy": CONFIG.get("PROXY_URL") or None})
                     d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
                     _process_bms_stats(tgt, d_status, len(d_html), d_stats, keyword, city, discoveries, label=dc)
@@ -1265,46 +1223,45 @@ def poll_bms():
 def run_sweep():
     sweep_start = time.time()
     print(f"\n========================================================")
-    print(f"[Arrakis Radar] Rows A–G Sweep Started at {datetime.now().strftime('%H:%M:%S')}")
-    print(f"Rule: ONLY Desired Rows A–G (Elite ₹508.34) at Palazzo & Luxe on 16th (Checked every sweep)")
+    print(f"[Arrakis Radar] 28th Palazzo Sweep Started at {datetime.now().strftime('%H:%M:%S')}")
+    print(f"Rule: ONLY Palazzo IMAX on 28th (Dune 3 ticket opening — checked every 5 mins)")
     print(f"Active Persisted State Keys: {len(NOTIFIED_KEYS)}")
     print(f"========================================================")
 
     bms_t0 = time.time()
     res_bms = poll_bms()
-    print(f"[BookMyShow] Sweep completed in {int((time.time() - bms_t0) * 1000)}ms | Open A–G matches: {len(res_bms)}")
+    print(f"[BookMyShow] Sweep completed in {int((time.time() - bms_t0) * 1000)}ms | 28th Palazzo matches: {len(res_bms)}")
 
     dist_t0 = time.time()
     res_district = poll_district()
-    print(f"[District] Sweep completed in {int((time.time() - dist_t0) * 1000)}ms | Open A–G matches: {len(res_district)}")
+    print(f"[District] Sweep completed in {int((time.time() - dist_t0) * 1000)}ms | 28th Palazzo matches: {len(res_district)}")
 
     all_res = res_bms + res_district
     total_ms = int((time.time() - sweep_start) * 1000)
     if not all_res:
-        print(f"[Arrakis Radar] Sweep finished in {total_ms}ms — no open seats in Desired Rows A–G yet. Standing by...")
+        print(f"[Arrakis Radar] Sweep finished in {total_ms}ms — no 28th Palazzo Dune 3 openings yet. Standing by...")
     else:
-        print(f"[Arrakis Radar] ✅ Sweep finished in {total_ms}ms — {len(all_res)} Desired Rows A–G match(es) detected!")
+        print(f"[Arrakis Radar] ✅ Sweep finished in {total_ms}ms — {len(all_res)} 28th Palazzo opening(s) detected!")
 
     send_ntfy_heartbeat(len(all_res))
     return all_res
 
 def test_alert():
-    print("[Test] Sending simulated test alert for Desired Rows A–G...")
-    mock_rows_ag = {
-        "title": "DUNE 3: MESSIAH (CHENNAI IMAX LASER)",
-        "platform": "BookMyShow & District [ROWS A-G RADAR]",
-        "url": "https://in.bookmyshow.com/cinemas/che/pvr-palazzo-the-nexus-vijaya-mall-vadapalani-chennai/buytickets/PALZ/",
+    print("[Test] Sending simulated test alert for 28th Palazzo IMAX (Dune 3)...")
+    mock_28th = {
+        "title": "DUNE: PART THREE (IMAX 2D)",
+        "platform": "BookMyShow & District [28TH PALAZZO RADAR]",
+        "url": "https://in.bookmyshow.com/cinemas/chen/pvr-palazzo-the-nexus-vijaya-mall/buytickets/PVPZ",
         "city": CONFIG["CITY"],
-        "cinema": "PVR INOX Palazzo IMAX (Nexus Vijaya Vadapalani)",
-        "showDate": "December 16th",
-        "rows": "Desired Rows A–G (Elite ₹508.34 - Top/Back Rows)",
+        "cinema": "PVR INOX Palazzo IMAX (Nexus Vijaya)",
+        "showDate": "December 28th",
         "format": "IMAX Laser (1.90:1)",
-        "status": "DESIRED ROWS A–G (ELITE SEATS) UNLOCKED ONLINE!",
-        "ruleType": "ROWS_A_TO_G_RELEASE",
-        "badge": "💺 ROWS A–G RELEASED (Palazzo IMAX - 16th)"
+        "status": "28TH DUNE 3 TICKETS OPENED!",
+        "ruleType": "PALAZZO_28TH_OPENING",
+        "badge": "🎟️ 28TH TICKETS OPENED (PVR INOX Palazzo IMAX)"
     }
-    dispatch_alerts(mock_rows_ag)
-    print("[Test] Completed simulated Rows A–G test alert.")
+    dispatch_alerts(mock_28th)
+    print("[Test] Completed simulated 28th Palazzo test alert.")
 
 if __name__ == "__main__":
     loop_arg = next((a for a in sys.argv if a.startswith("--loop-minutes=")), None)
