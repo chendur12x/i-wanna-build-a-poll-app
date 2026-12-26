@@ -98,19 +98,23 @@ def evaluate_show_eligibility(cinema_name, show_date, venue_details="", extra_co
     cinema_text = f"{cinema_name} {venue_details}".lower()
     date_str = str(show_date or "").strip().lower()
 
-    # ONLY Rule: Palazzo IMAX alone on the 28th (Dune 3 ticket opening)
+    # ONLY Rule: Desired Rows A-G (Elite Tier ₹508.34) at Palazzo IMAX alone on the 28th
     is_palazzo = any(k in cinema_text for k in ["palazzo", "nexus vijaya", "pvpz", "palz"])
     is_28th = bool(re.search(r'(?:^|\D)28(?:th)?(?:\D|$)|-28\b|28-|\b28\b', date_str, re.I))
+    is_rows_ag_open = bool(
+        extra_context.get("is_rows_a_g_open") or
+        re.search(r'(?:rows?[-_\s]*[a-g]\b|elite|₹?508(?:\.34)?)', f"{venue_details} {extra_context.get('raw_seats', '')}", re.I)
+    )
 
-    if is_palazzo and is_28th:
+    if is_palazzo and is_28th and is_rows_ag_open:
         return {
             "eligible": True,
-            "ruleType": "PALAZZO_28TH_OPENING",
+            "ruleType": "ROWS_A_TO_G_RELEASE",
             "priority": "ULTRA_CRITICAL",
-            "badge": f"🎟️ 28TH TICKETS OPENED ({cinema_name})",
+            "badge": f"💺 ROWS A–G RELEASED ({cinema_name})",
             "cinema": cinema_name,
             "date": show_date or "28th",
-            "rows": extra_context.get("rows", "All IMAX Shows Open (28th)")
+            "rows": extra_context.get("rows", "Desired Rows A–G (Elite Tier ₹508.34)")
         }
 
     return {
@@ -195,7 +199,7 @@ def send_telegram(ticket):
     chat_id = CONFIG["TELEGRAM_CHAT_ID"]
     if not token or not chat_id:
         return
-    header = f"🚨🎟️ *28TH TICKETS OPENED: {ticket.get('cinema', 'PALAZZO IMAX').upper()}!* 🚨"
+    header = f"🚨💺 *ROWS A–G OPENED (28TH): {ticket.get('cinema', 'PALAZZO IMAX').upper()}!* 🚨"
 
     text = (
         f"{header}\n"
@@ -204,6 +208,7 @@ def send_telegram(ticket):
         f"🎯 *Filter Match:* {ticket.get('badge')}\n"
         f"🏛️ *Cinema:* {ticket.get('cinema')}\n"
         f"📅 *Show Date:* {ticket.get('showDate')}\n"
+        + (f"💺 *Monitored Rows:* {ticket['rows']}\n" if ticket.get('rows') else "") +
         f"🎞️ *Format:* {ticket.get('format', 'IMAX Laser')}\n"
         f"📍 *Platform:* {ticket.get('platform')}\n"
         f"🎟️ *Status:* *{ticket.get('status')}*\n"
@@ -223,7 +228,7 @@ def send_discord(ticket):
     webhook = CONFIG["DISCORD_WEBHOOK_URL"]
     if not webhook:
         return
-    headline = f"🚨🎟️ @everyone **28TH DUNE 3 TICKETS JUST OPENED AT {ticket.get('cinema', 'PALAZZO IMAX').upper()}!**"
+    headline = f"🚨💺 @everyone **DESIRED ROWS A–G OPENED AT {ticket.get('cinema', 'PALAZZO IMAX').upper()} (28TH)!**"
     color = 0xff0055
 
     payload = {
@@ -249,8 +254,8 @@ def send_ntfy(ticket):
     topic = CONFIG["NTFY_TOPIC"].replace("https://ntfy.sh/", "").strip()
     if not topic:
         return
-    raw_title = f"28TH OPENED: {ticket.get('cinema', 'PALAZZO IMAX')}!"
-    tags = "rotating_light,ticket,fire,star"
+    raw_title = f"ROWS A-G OPENED: {ticket.get('cinema', 'PALAZZO IMAX')} (28TH)!"
+    tags = "seat,rotating_light,fire,star"
 
     clean_title = re.sub(r'[^\x00-\x7F]', '', raw_title).strip()
     headers = {
@@ -274,9 +279,9 @@ def send_ntfy_heartbeat(matches_count=0):
     title = f"Arrakis Radar: Heartbeat OK ({now_str} IST)"
     clean_title = re.sub(r'[^\x00-\x7F]', '', title).strip()
     body = (
-        f"[{runner}] Active sweep at {now_str} IST. 28th Palazzo Dune 3 matches detected: {matches_count}."
+        f"[{runner}] Active sweep at {now_str} IST. Rows A-G (28th Palazzo) matches detected: {matches_count}."
         if matches_count > 0
-        else f"[{runner}] 5-min sweep at {now_str} IST. Standing by. Monitored: Palazzo IMAX alone on 28th (Dune 3)."
+        else f"[{runner}] 5-min sweep at {now_str} IST. Standing by. Monitored: Rows A-G (Elite) at Palazzo IMAX alone on 28th (Dune 3)."
     )
     headers = {
         "Title": clean_title,
@@ -291,7 +296,7 @@ def send_ntfy_heartbeat(matches_count=0):
         print(f"[Heartbeat/Ntfy] Failed to dispatch heartbeat: {e}")
 
 def send_voice_call(ticket):
-    msg = f"Urgent ticket alert! Dune 3 tickets for the 28th show have just opened at {ticket.get('cinema', 'Palazzo IMAX')}! Open your app and book immediately!"
+    msg = f"Urgent seat alert! Desired rows A to G tickets have just opened up at {ticket.get('cinema', 'Palazzo IMAX')} for the 28th show! Open your app and book immediately!"
 
     # 1. Twilio Voice Call
     sid = CONFIG["TWILIO_ACCOUNT_SID"]
@@ -695,12 +700,12 @@ def _cloakbrowser_district_session(movie_url, device_id):
             parsed_next = json.loads(m_next.group(1))
             movies_state = parsed_next.get("props", {}).get("pageProps", {}).get("initialState", {}).get("movies", {})
             sess_obj = next(iter((movies_state.get("movieSessions") or {}).values()), None)
-            if sess_obj and sess_obj.get("searchDate") == "2026-12-16":
+            if sess_obj and sess_obj.get("searchDate") == "2026-12-28":
                 page_data = sess_obj.get("pageData") or {}
                 cinemas = (page_data.get("nearbyCinemas") or []) + (page_data.get("farCinemas") or [])
                 target_cinemas = [
                     c for c in cinemas
-                    if re.search(r'palazzo|nexus vijaya|luxe|phoenix market city|jazz cinemas', c.get("cinemaInfo", {}).get("name", ""), re.I)
+                    if re.search(r'palazzo|nexus vijaya', c.get("cinemaInfo", {}).get("name", ""), re.I)
                 ]
                 sessions_to_check = []
                 for c in target_cinemas:
@@ -874,13 +879,33 @@ def poll_district():
                 total_avail = sum((a.get("sAvail") or 0) for a in (session.get("areas") or []))
                 show_time_raw = session.get("showTime") or ""
                 show_time_str = show_time_raw.split("T")[1] if "T" in show_time_raw else show_time_raw
-                print(f"{log_prefix} {c_name} ({show_time_str}): Total avail={total_avail}")
 
-                if total_avail > 0:
+                if total_avail == 0:
+                    print(f"{log_prefix} {c_name} ({show_time_str}): 0 seats available. Skipping seat-map call.")
+                    continue
+
+                if browser_seat_maps is not None:
+                    open_seats_ag = browser_seat_maps.get(str(session.get("sid")), [])
+                else:
+                    if not guest_token:
+                        guest_token = _get_district_guest_token(device_id, proxy=active_proxy)
+
+                    open_seats_ag = (
+                        _check_district_rows_ag(session.get("cid"), session.get("sid"), guest_token, device_id, proxy=active_proxy)
+                        if guest_token else []
+                    )
+                seat_preview = ", ".join(open_seats_ag) if open_seats_ag else "none"
+                print(f"{log_prefix} {c_name} ({show_time_str}): Total avail={total_avail} | Rows A–G open={len(open_seats_ag)} [{seat_preview}]")
+
+                if open_seats_ag:
                     eval_res = evaluate_show_eligibility(
                         c_name,
                         "2026-12-28",
-                        f"Palazzo 28th Open ({total_avail} seats)",
+                        f"Palazzo Rows {seat_preview}",
+                        {
+                            "is_rows_a_g_open": True,
+                            "rows": f"Rows A–G Open: {seat_preview}",
+                        },
                     )
                     if eval_res["eligible"]:
                         item = {
@@ -891,8 +916,9 @@ def poll_district():
                             "cinema": c_name,
                             "showDate": f"2026-12-28 ({show_time_str})",
                             "showTime": show_time_str,
+                            "rows": eval_res.get("rows"),
                             "format": "IMAX Laser (1.90:1)",
-                            "status": f"28TH TICKETS OPENED ({total_avail} SEATS AVAILABLE)!",
+                            "status": f"ROWS A–G OPEN ({len(open_seats_ag)} SEATS): {seat_preview}",
                             "ruleType": eval_res["ruleType"],
                             "badge": eval_res["badge"],
                         }
@@ -968,7 +994,7 @@ def _extract_bms_show_stats(html, keyword, format_req="IMAX"):
                 attrs = str(st.get("Attributes", ""))
                 is_desired_format = is_format_match or (format_req.lower() in attrs.lower())
 
-                if is_movie_match and is_desired_format and is_28th and show_has_avail:
+                if is_movie_match and is_desired_format and is_28th and show_has_avail and has_elite_avail:
                     desired_shows += 1
                     desired_seats += show_seats
                     matched_items.append({
@@ -1103,6 +1129,30 @@ def _botasaurus_bms_session(driver: Driver, data):
                     d_status = d_resp.status_code
                     d_html = d_resp.text or ""
                     d_stats = _extract_bms_show_stats(d_html, keyword, format_req) if d_status == 200 else None
+                    if d_stats and d_stats["matched_items"]:
+                        venue_code = tgt["url"].rstrip("/").split("/")[-1]
+                        verified_items = []
+                        for item in d_stats["matched_items"]:
+                            sm = _check_rows_ag_on_seatmap(
+                                driver,
+                                item.get("eventCode"),
+                                venue_code,
+                                item.get("sessionId"),
+                                item.get("dateCode"),
+                            )
+                            if sm:
+                                print(
+                                    f"[BookMyShow/SeatMap] {venue_code} {item['showTime']} -> "
+                                    f"Rows A-G available: {sm['agCount']} {sm['agRows']} | "
+                                    f"Total available on map: {sm['totalAvailCount']}"
+                                )
+                                if sm["agCount"] > 0:
+                                    item["seats"] = sm["agCount"]
+                                    item["agRows"] = sm["agRows"]
+                                    verified_items.append(item)
+                        d_stats["matched_items"] = verified_items
+                        d_stats["desired_shows"] = len(verified_items)
+                        d_stats["desired_seats"] = sum(i["seats"] for i in verified_items)
                     date_results.append({
                         "date_code": dc,
                         "status": d_status,
@@ -1130,10 +1180,13 @@ def _process_bms_stats(tgt, status, html_len, stats, keyword, city, discoveries,
             f"Events: {stats['total_events']} | "
             f"Tickets/Shows Available: {stats['available_shows']}/{stats['total_shows']} "
             f"(Seats: {stats['available_seats']}) | "
-            f"Desired ({keyword}/28th): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
+            f"Desired ({keyword}/28th/Elite): {stats['desired_shows']} shows ({stats['desired_seats']} seats)"
         )
         for match in stats["matched_items"]:
-            eval_res = evaluate_show_eligibility(tgt["cinema"], "28th Show", "Palazzo 28th Opening")
+            eval_res = evaluate_show_eligibility(tgt["cinema"], "28th Show", "Palazzo 28th Rows A-G Radar", {
+                "is_rows_a_g_open": True,
+                "rows": "Desired Rows A–G (Elite Tier ₹508.34)"
+            })
             if eval_res["eligible"]:
                 item = {
                     "title": match["event"].upper(),
@@ -1142,8 +1195,9 @@ def _process_bms_stats(tgt, status, html_len, stats, keyword, city, discoveries,
                     "city": city,
                     "cinema": tgt["cinema"],
                     "showDate": f"28th Show ({match['showTime']})",
+                    "rows": eval_res.get("rows"),
                     "format": "IMAX Laser (1.90:1)",
-                    "status": "28TH DUNE 3 TICKETS OPENED!",
+                    "status": "DESIRED ROWS A–G TICKETS OPENED!",
                     "ruleType": eval_res["ruleType"],
                     "badge": eval_res["badge"]
                 }
@@ -1223,45 +1277,46 @@ def poll_bms():
 def run_sweep():
     sweep_start = time.time()
     print(f"\n========================================================")
-    print(f"[Arrakis Radar] 28th Palazzo Sweep Started at {datetime.now().strftime('%H:%M:%S')}")
-    print(f"Rule: ONLY Palazzo IMAX on 28th (Dune 3 ticket opening — checked every 5 mins)")
+    print(f"[Arrakis Radar] Rows A–G (28th Palazzo) Sweep Started at {datetime.now().strftime('%H:%M:%S')}")
+    print(f"Rule: ONLY Desired Rows A–G (Elite ₹508.34) at Palazzo IMAX alone on 28th (Checked every 5 mins)")
     print(f"Active Persisted State Keys: {len(NOTIFIED_KEYS)}")
     print(f"========================================================")
 
     bms_t0 = time.time()
     res_bms = poll_bms()
-    print(f"[BookMyShow] Sweep completed in {int((time.time() - bms_t0) * 1000)}ms | 28th Palazzo matches: {len(res_bms)}")
+    print(f"[BookMyShow] Sweep completed in {int((time.time() - bms_t0) * 1000)}ms | Open A–G matches: {len(res_bms)}")
 
     dist_t0 = time.time()
     res_district = poll_district()
-    print(f"[District] Sweep completed in {int((time.time() - dist_t0) * 1000)}ms | 28th Palazzo matches: {len(res_district)}")
+    print(f"[District] Sweep completed in {int((time.time() - dist_t0) * 1000)}ms | Open A–G matches: {len(res_district)}")
 
     all_res = res_bms + res_district
     total_ms = int((time.time() - sweep_start) * 1000)
     if not all_res:
-        print(f"[Arrakis Radar] Sweep finished in {total_ms}ms — no 28th Palazzo Dune 3 openings yet. Standing by...")
+        print(f"[Arrakis Radar] Sweep finished in {total_ms}ms — no open seats in Desired Rows A–G (28th Palazzo) yet. Standing by...")
     else:
-        print(f"[Arrakis Radar] ✅ Sweep finished in {total_ms}ms — {len(all_res)} 28th Palazzo opening(s) detected!")
+        print(f"[Arrakis Radar] ✅ Sweep finished in {total_ms}ms — {len(all_res)} Desired Rows A–G match(es) detected!")
 
     send_ntfy_heartbeat(len(all_res))
     return all_res
 
 def test_alert():
-    print("[Test] Sending simulated test alert for 28th Palazzo IMAX (Dune 3)...")
+    print("[Test] Sending simulated test alert for Desired Rows A–G (28th Palazzo)...")
     mock_28th = {
         "title": "DUNE: PART THREE (IMAX 2D)",
-        "platform": "BookMyShow & District [28TH PALAZZO RADAR]",
+        "platform": "BookMyShow & District [28TH PALAZZO ROWS A-G]",
         "url": "https://in.bookmyshow.com/cinemas/chen/pvr-palazzo-the-nexus-vijaya-mall/buytickets/PVPZ",
         "city": CONFIG["CITY"],
         "cinema": "PVR INOX Palazzo IMAX (Nexus Vijaya)",
         "showDate": "December 28th",
+        "rows": "Desired Rows A–G (Elite ₹508.34)",
         "format": "IMAX Laser (1.90:1)",
-        "status": "28TH DUNE 3 TICKETS OPENED!",
-        "ruleType": "PALAZZO_28TH_OPENING",
-        "badge": "🎟️ 28TH TICKETS OPENED (PVR INOX Palazzo IMAX)"
+        "status": "DESIRED ROWS A–G TICKETS OPENED!",
+        "ruleType": "ROWS_A_TO_G_RELEASE",
+        "badge": "💺 ROWS A–G RELEASED (PVR INOX Palazzo IMAX)"
     }
     dispatch_alerts(mock_28th)
-    print("[Test] Completed simulated 28th Palazzo test alert.")
+    print("[Test] Completed simulated 28th Palazzo Rows A–G test alert.")
 
 if __name__ == "__main__":
     loop_arg = next((a for a in sys.argv if a.startswith("--loop-minutes=")), None)
